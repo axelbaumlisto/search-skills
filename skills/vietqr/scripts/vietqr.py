@@ -90,6 +90,13 @@ def resolve_bank(value: str) -> str:
 
 
 def build(bank: str, acc: str, amount: str, info: str, name: str, template: str) -> str:
+    # Account numbers are digits only in the VietQR path segment: the URL template is
+    # "{bank}-{acc}-{template}", so any dash/space inside the account splits it into
+    # extra fields and the image comes back with a mangled/wrong account. Banks print
+    # accounts grouped (700-038-746560), so strip separators before building the URL.
+    acc = re.sub(r"[^0-9A-Za-z]", "", acc)
+    if not acc:
+        sys.exit("номер счёта пуст или содержит только разделители")
     params = {"addInfo": deaccent(info)}
     if amount:
         params["amount"] = str(int(str(amount).replace(".", "").replace(",", "").replace(" ", "")))
@@ -122,20 +129,35 @@ def fetch(url: str, out: str) -> str:
                 os.unlink(tmp)
         return out
     if data.lstrip().startswith(b"<svg") or content_type == "image/svg+xml":
+        # Prefer rsvg-convert: it renders text through pango, so it does not need
+        # fontconfig-registered fonts. ImageMagick's SVG delegate needs a font and
+        # fails with "unable to read font''" on a machine without any registered.
+        converters = []
+        rsvg = shutil.which("rsvg-convert")
+        if rsvg:
+            converters.append(([rsvg, "-w", "1080", "-b", "white"], "rsvg-convert"))
         magick = shutil.which("magick")
-        if not magick:
-            sys.exit("vietqr.io вернул SVG; для PNG установи ImageMagick (команда magick)")
+        if magick:
+            converters.append(([magick, "-background", "white"], "ImageMagick"))
+        if not converters:
+            sys.exit("vietqr.io вернул SVG; установи rsvg-convert или ImageMagick")
         with tempfile.TemporaryDirectory(prefix="vietqr-") as td:
             svg = os.path.join(td, "source.svg")
-            png = os.path.join(td, "result.png")
             with open(svg, "wb") as fh:
                 fh.write(data)
-            p = subprocess.run([magick, "-background", "white", svg, png],
-                               capture_output=True, text=True)
-            if p.returncode or not os.path.exists(png):
-                sys.exit(f"не удалось преобразовать VietQR SVG в PNG: {p.stderr[:160]}")
-            os.replace(png, out)
-        return out
+            errors = []
+            for cmd, label in converters:
+                png = os.path.join(td, f"result-{label.replace(' ', '')}.png")
+                if label == "rsvg-convert":
+                    argv = cmd + ["-o", png, svg]
+                else:
+                    argv = cmd + [svg, png]
+                p = subprocess.run(argv, capture_output=True, text=True)
+                if p.returncode == 0 and os.path.exists(png) and os.path.getsize(png) > 0:
+                    os.replace(png, out)
+                    return out
+                errors.append(f"{label}: {(p.stderr or p.stdout).strip()[:120]}")
+        sys.exit("не удалось преобразовать VietQR SVG в PNG — " + "; ".join(errors))
     sys.exit(f"vietqr.io вернул неожиданный {content_type} ({len(data)} байт) — проверь счёт и BIN")
 
 
