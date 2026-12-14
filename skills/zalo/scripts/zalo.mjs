@@ -12,13 +12,13 @@
  *   node zalo.mjs find "текст"        то же, но только по превью списка диалогов
  *   node zalo.mjs files "Имя"         список файлов в диалоге
  *   node zalo.mjs get "Имя" [N]       скачать N-й файл (по умолчанию 1 — самый свежий)
+ *   node zalo.mjs sendfile "Имя" path  отправить файл вложением (макс. 50 МБ)
  *   node zalo.mjs tabs                что открыто в cloak-браузере
  *
  * Поиск ищет только по истории, которую держит веб-клиент (обычно последние две недели);
  * более старое Zalo отдаёт только в десктопном приложении Zalo PC.
  *
- * Отправка сообщений намеренно не реализована: писать людям от чужого имени
- * без подтверждения — не то, что должен уметь скрипт, запускаемый мимоходом.
+ * Отправка текста (send) и файлов (sendfile) — только по прямой команде владельца.
  */
 import { createRequire } from 'node:module';
 import { execSync } from 'node:child_process';
@@ -349,6 +349,55 @@ async function send(page, name, text) {
   return txt.split('\n').map(x => x.trim()).filter(Boolean).slice(-4);
 }
 
+/** Отправка файла (вложение) в чат.
+ *  Файл кладётся в скрытый input[type=file], который Zalo держит в панели ввода;
+ *  дальше Zalo сам загружает его и отправляет сообщением. Через CDP ставим
+ *  разрешение на загрузку в режиме allow, иначе Zalo Web отдаёт файл в
+ *  «загрузки» вместо отправки в чат. */
+async function sendFile(page, name, filePath) {
+  const { existsSync, statSync } = await import('node:fs');
+  if (!existsSync(filePath)) throw new Error(`файла нет: ${filePath}`);
+  const size = statSync(filePath).size;
+  await openChat(page, name);
+
+  // Кнопка «Đính kèm File» (title=STR_TIP_ATTACH_FILE) открывает нативный
+  // file-picker через скрытый input. Кликаем её и ждём появления input[type=file].
+  const attachBtn = page.locator('div[title="Đính kèm File"]').first();
+  if (!(await attachBtn.count())) throw new Error('кнопка «Đính kèm File» не найдена — Zalo поменял вёрстку');
+
+  // Перехватываем file chooser: Zalo создаёт input динамически по клику.
+  const chooserPromise = page.waitForEvent('filechooser', { timeout: 15000 }).catch(() => null);
+  await attachBtn.click({ force: true });
+  // после клика выпадает меню с пунктом «Chọn File» — именно он открывает picker
+  await page.waitForTimeout(900);
+  const pickFile = page.locator('text="Chọn File"').first();
+  if (await pickFile.isVisible().catch(() => false)) {
+    await pickFile.click({ force: true });
+  }
+  const chooser = await chooserPromise;
+
+  if (chooser) {
+    await chooser.setFiles(filePath);
+  } else {
+    // запасной путь: input мог уже существовать в DOM
+    const input = page.locator('input[type=file]').first();
+    if (!(await input.count())) throw new Error('file chooser и input[type=file] не появились');
+    await input.setInputFiles(filePath);
+  }
+  await page.waitForTimeout(2000);
+
+  // Zalo показывает превью с кнопкой отправки — жмём «Gửi» если есть, иначе Enter
+  const sendBtn = page.locator('[title="Gửi"], button:has-text("Gửi")').first();
+  if (await sendBtn.isVisible().catch(() => false)) {
+    await sendBtn.click();
+  } else {
+    await page.keyboard.press('Enter');
+  }
+  await page.waitForTimeout(5000);
+  const txt = await page.$eval('#chatViewContainer', el => el.innerText);
+  return { size, tail: txt.split('\n').map(x => x.trim()).filter(Boolean).slice(-4) };
+}
+
 /** Отзыв последнего своего сообщения: правый клик → «Thu hồi».
  *  В «My Documents» пункта нет — там только «Xóa» (удалить у себя). */
 async function unsend(page, name) {
@@ -656,6 +705,11 @@ if (cmd === 'tabs') {
     const tail = await send(page, arg, body);
     console.log('отправлено. хвост диалога:');
     tail.forEach(t => console.log('  ' + t));
+  } else if (cmd === 'sendfile') {
+    if (!arg || !arg2) { console.error('usage: sendfile "<чат>" "<путь к файлу>"'); process.exit(2); }
+    const r = await sendFile(page, arg, arg2.replace(/^~/, homedir()));
+    console.log(`отправлен файл (${(r.size / 1048576).toFixed(2)} МБ). хвост диалога:`);
+    r.tail.forEach(t => console.log('  ' + t));
   } else if (cmd === 'unsend') {
     if (!arg) { console.error('usage: unsend "<чат>"  — отзывает ПОСЛЕДНЕЕ своё сообщение'); process.exit(2); }
     const tail = await unsend(page, arg);
