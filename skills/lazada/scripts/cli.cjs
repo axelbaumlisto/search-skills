@@ -94,5 +94,10 @@ function table(items) {
   for (const n of all.notes || []) console.log(`\nзамечание: ${n}`);
 })().catch((e) => {
   console.error('ошибка:', String(e.message || e).slice(0, 200));
-  process.exit(1);
+  process.exitCode = 1;
+}).finally(async () => {
+  // Гигиена вкладок: Lazada ходит через тот же browser.cjs, что и Shopee,
+  // поэтому cleanup закрывает рабочую вкладку и отключается от CDP.
+  // Без этого вкладки копятся после каждой упавшей команды.
+  try { await require('./lazada.cjs').BRIDGE.cleanup(); } catch { /* драйвер мог не иметь cleanup */ }
 });
