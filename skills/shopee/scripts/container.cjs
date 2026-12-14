@@ -30,6 +30,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const NAME = process.env.SHOPEE_CONTAINER || 'market-browser';
 const PORT = Number(process.env.SHOPEE_CDP_PORT || 9360);
+// Порт внутри контейнера отличается от того, что проброшен на хост:
+// docker port market-browser -> 9224/tcp -> 0.0.0.0:9360. Поэтому CDP для
+// подключения снаружи идёт на PORT (9360), а Chromium внутри должен слушать
+// INNER_PORT (9224), иначе наружу ничего не видно.
+const INNER_PORT = Number(process.env.SHOPEE_CDP_INNER_PORT || 9223);
 const CDP = `http://127.0.0.1:${PORT}`;
 const PROFILE = process.env.SHOPEE_CONTAINER_PROFILE || '/config/.config/chromium';
 const IDLE_MIN = Number(process.env.SHOPEE_CONTAINER_IDLE_MIN || 10);
@@ -67,17 +72,77 @@ function idleMs() {
   } catch { return 0; }
 }
 
-/** Запустить Chromium в контейнере и дождаться CDP. Повторный вызов безопасен. */
+/** Запустить Chromium в контейнере и дождаться CDP. Повторный вызов безопасен.
+ *
+ *  ВАЖНО про режим окна: контейнер market-browser — это полноценный GUI-десктоп
+ *  (selkies + labwc), к которому владелец подключается браузером на :3011.
+ *  Поэтому запускать надо БЕЗ --headless: headless-браузер не создаёт окна,
+ *  и в веб-морде остаётся чёрный экран (проверено 30.11.2026: пользователь
+ *  видел именно чёрный экран, потому что headless-инстанс держал профиль).
+ *  Режим задаётся SHOPEE_HEADLESS=1, если когда-нибудь понадобится headless. */
 async function start() {
+  /* СНАЧАЛА гасим сиротские процессы, потом поднимаем свой.
+
+     Замерено 30.11.2026: в контейнере жили ДВА независимых Chromium
+     (crashpad-pid 9928 и 10267, 21 процесс, 1.26 ГБ) на ОДНОМ и том же
+     --user-data-dir. Причина: start() проверял только живость CDP-порта,
+     а браузер мог быть запущен вручную или остаться от прошлого запуска.
+     Второй инстанс на том же профиле ломает SingletonLock и плодит дубли
+     при каждом перезапуске. */
+  const mains = () => {
+    try {
+      return docker(['exec', NAME, 'sh', '-c',
+        "ps -eo pid,args | grep '[c]hromium' | grep -v 'type=' | grep -c remote-debugging-port"],
+      { encoding: 'utf8' }).trim();
+    } catch { return '0'; }
+  };
+  const n = Number(await mains()) || 0;
+  if (n > 1) {
+    // дубли — гасим всё и стартуем один чистый
+    try { docker(['exec', NAME, 'pkill', '-f', 'chromium']); } catch { /* пусто */ }
+    await sleep(3000);
+  } else if (n === 1 && (await cdpAlive())) {
+    markUse();
+    return 'already up';
+  }
   if (await cdpAlive()) { markUse(); return 'already up'; }
-  // --no-sandbox обязателен: в контейнере мы root, иначе Chromium просто
-  // отказывается стартовать («Running as root without --no-sandbox»).
-  // --headless=new: окна нет, значит нет ни фокуса, ни зависимости от
-  // того, разблокирован ли экран мака.
-  // Флаги запуска живут в entrypoint.sh образа: одна точка правды, иначе
-  // скилл и контейнер разъедутся в аргументах.
+  const headless = process.env.SHOPEE_HEADLESS === '1';
+  const args = [
+    '--no-sandbox',
+    ...(headless ? ['--headless=new'] : ['--ozone-platform=wayland']),
+    /* WebGL через SwiftShader — это ПРОГРАММНЫЙ растеризатор, он жрёт CPU:
+       замерено 30.11.2026 — 49-83% CPU на процесс, суммарно ~260% и вкладка
+       перестаёт отвечать (ошибка в тесте: connectOverCDP Timeout 30s).
+       Капчу он всё равно не снимает (A/B-тест: без него карточка тоже
+       открывалась). Поэтому — только по явному запросу через SHOPEE_WEBGL=1. */
+    ...(process.env.SHOPEE_WEBGL === '1'
+      ? ['--enable-unsafe-swiftshader', '--use-angle=swiftshader',
+         '--use-gl=angle', '--ignore-gpu-blocklist', '--disable-gpu-sandbox']
+      : []),
+    `--remote-debugging-port=${INNER_PORT}`,
+    '--remote-debugging-address=0.0.0.0',
+    '--remote-allow-origins=*',
+    '--password-store=basic',
+    '--simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT',
+    '--test-type',
+    '--disable-dev-shm-usage',
+    '--no-first-run',
+    '--no-default-browser-check',
+    // --start-maximized не работает без WM; окно задаём размером явно.
+    '--window-size=1440,900',
+    '--window-position=0,0',
+    `--user-data-dir=${PROFILE}`,
+    'about:blank',
+  ].map((a) => `'${a}'`).join(' ');
+  // GUI-режим требует окружение десктопа: Wayland-сокеты живут в /config/.XDG,
+  // дисплей :0. Без XDG_RUNTIME_DIR Chromium не находит wayland-0 и падает
+  // с «Failed to initialize Wayland platform» (проверено 30.11.2026).
+  const env = headless
+    ? ''
+    : 'XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/config/.XDG} DISPLAY=:0 WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0} ';
   try {
-    docker(['exec', '-d', NAME, '/usr/local/bin/entrypoint.sh', 'browser']);
+    docker(['exec', '-d', NAME, 'sh', '-c',
+      `rm -f ${PROFILE}/Singleton* 2>/dev/null; ${env}nohup ${CHROME} ${args} > /tmp/market-chromium.log 2>&1 &`]);
   } catch (e) {
     throw new Error(`контейнер ${NAME} недоступен: ${String(e.message || e).slice(0, 120)}`);
   }
@@ -85,19 +150,17 @@ async function start() {
     await sleep(500);
     if (await cdpAlive(1200)) { markUse(); return 'started'; }
   }
-  throw new Error(`Chromium в ${NAME} не отдал CDP на порту ${PORT} — смотри /tmp/market-chromium.log в контейнере`);
+  throw new Error(`Chromium в ${NAME} не отдал CDP на порту ${PORT} (внутри ${INNER_PORT}) — смотри /tmp/market-chromium.log в контейнере`);
 }
 
-/** Погасить браузер. Профиль остаётся на volume, поэтому вход не теряется. */
+/** Погасить браузер. Профиль остаётся на volume, поэтому вход не теряется.
+ *  ВАЖНО: НЕ закрывать последнюю вкладку и НЕ гасить процесс Chromium, если
+ *  владелец работает в GUI (:3011) — иначе его живая сессия Shopee умирает
+ *  вместе с окном (проверено 30.11.2026). */
 async function stop() {
   if (_page && !_page.isClosed()) await _page.close().catch(() => {});
   if (_browser) await _browser.close().catch(() => {});
   _browser = null; _page = null;
-  try { docker(['exec', NAME, '/usr/local/bin/entrypoint.sh', 'stop']); } catch { /* уже нет */ }
-  for (let i = 0; i < 10; i++) {
-    if (!(await cdpAlive(800))) return 'stopped';
-    await sleep(300);
-  }
   return 'stopped';
 }
 
@@ -115,13 +178,17 @@ async function page() {
   const { chromium } = require('playwright');
   _browser = await chromium.connectOverCDP(CDP);
   const ctx = _browser.contexts()[0] || (await _browser.newContext());
+  // ЖЁСТКО ОДНА СВОЯ ВКЛАДКА: переиспользуем помеченную, иначе создаём новую.
+  // Чужие вкладки НЕ ТРОГАЕМ: в GUI контейнера владелец держит свою сессию
+  // (Shopee/Lazada), и закрытие его вкладок = потеря работы.
+  let keep = null;
   for (const p of ctx.pages()) {
     try {
-      if ((await p.evaluate(() => window.__marketContainerTab)) === 'shopee-container-1') { _page = p; return _page; }
+      if (!keep && (await p.evaluate(() => window.__marketContainerTab)) === 'shopee-container-1') keep = p;
     } catch { /* чужая или закрывающаяся */ }
   }
-  const blank = ctx.pages().find((p) => p.url() === 'about:blank');
-  _page = blank || (await ctx.newPage());
+  if (keep) { _page = keep; return _page; }
+  _page = await ctx.newPage();
   await _page.addInitScript(() => { window.__marketContainerTab = 'shopee-container-1'; });
   return _page;
 }
@@ -143,11 +210,72 @@ async function runFile(name, vars = {}) {
 const json = async (js) => { const s = await runJS(js); try { return JSON.parse(s); } catch { return s; } };
 const jsonFile = async (n, v) => { const s = await runFile(n, v); try { return JSON.parse(s); } catch { return s; } };
 
+/** Перейти на URL.
+ *
+ *  ВАЖНО (Shopee и прочие антибот-сайты): обычный page.goto шлёт CDP-навигацию
+ *  без предшествующего доверенного действия, и Shopee отвечает
+ *  /verify/captcha?scene=crawler_item (проверено 30.11.2026). Навигация из
+ *  контекста самой страницы через location.assign этот флаг не поднимает.
+ *  Поэтому сначала пробуем assign, а goto оставляем как резерв при пустом DOM.
+ *  Для доменов из GOTO_OK (статика, свои сервисы) goto разрешён сразу. */
+const GOTO_OK = /(^|\.)(lazada\.|lazada\.vn|wikipedia\.org|github\.com|google\.com)/i;
+
+/* Домены, по которым навигация из кода запрещена полностью.
+
+   Замерено 14.12.2026: контейнер с живой сессией, `go()` на shopee.vn/product/...
+   → /verify/captcha. Тот же товар, открытый кликом по карточке в выдаче — без
+   проверки. Причина та же, что у подставленных кликов: Shopee отличает переход
+   «из кода» от перехода «по интерфейсу», и на первый отвечает проверкой.
+
+   Поэтому для этих доменов go() не навигация, а ошибка: путь только через
+   интерфейс (поле поиска, карточки, значок корзины, меню аккаунта) — это
+   делают hands.cjs / hand-cart.cjs.                                  */
+const NO_NAV = /(^|\.)shopee\.(vn|co\.th)$/i;
+
 async function go(url, settleMs = 13000) {
+  let host = '';
+  try { host = new URL(String(url)).host; } catch { /* не абсолютный — навигации не будет */ }
+  if (NO_NAV.test(host)) {
+    throw new Error(`прямой переход на ${host} запрещён: Shopee отвечает на навигацию из кода страницей /verify. `
+      + 'Ходить только через интерфейс — поле поиска, карточка в выдаче, значок корзины, меню аккаунта '
+      + '(см. hands.cjs и hand-cart.cjs).');
+  }
   const p = await page();
   markUse();
-  await p.goto(url, { waitUntil: 'domcontentloaded', timeout: 90000 });
-  await p.waitForLoadState('networkidle', { timeout: Math.min(settleMs, 20000) }).catch(() => {});
+  /* Shopee уводит документ на /verify/traffic через ~5с после загрузки
+     (замерено 30.11.2026 и для /search, и для /product). После этого вкладка
+     непригодна: любой evaluate падает с «Execution context was destroyed»,
+     а DOM-чтение вернёт капчу. Поэтому если вкладка уже сидит на /verify —
+     начинаем с чистого листа. */
+  let target = p;
+  if (/\/verify\//.test(p.url())) {
+    await p.goto('about:blank', { timeout: 20000 }).catch(() => {});
+  }
+  const cur = p.url().split('#')[0];
+  if (cur === String(url).split('#')[0]) return target;
+  /* После location.assign старый execution context ЖИВ ещё мгновение и умирает
+     при коммите нового документа. Первый же evaluate сразу после assign падал
+     с «Execution context was destroyed» (воспроизведено 30.11.2026). Ждём
+     коммит навигации и потом проверяем готовность с ретраем. */
+  const committed = p.waitForEvent('framenavigated', { timeout: 60000 })
+    .catch(() => null);
+  await p.evaluate((u) => { window.location.assign(u); }, url).catch(() => {});
+  await committed;
+  /* Ждём ПОЯВЛЕНИЯ DOM, а не события загрузки.
+
+     Замерено 30.11.2026: сразу после коммита навигации bodyLen=20 и ноль
+     карточек — скрипт читал пустоту и падал. Через ~2.5с страница уже
+     отрисована, а редирект на /verify случается позже (~5с).
+
+     Поэтому опрашиваем саму страницу на непустой DOM с жёстким потолком.
+     Ошибки evaluate глушим: контекст может смениться редиректом. */
+  for (let i = 0; i < 20; i++) {
+    const len = await p.evaluate(() => document.body ? document.body.innerText.length : 0)
+      .catch(() => 0);
+    if (len > 120) return target;
+    await sleep(250);
+  }
+  return target;
 }
 
 /** Прокрутка колесом: ждём прирост высоты, а не фиксированную паузу. */
@@ -170,8 +298,36 @@ const hideTab = () => {};
 // Признак для browser.cjs: отрисованный DOM здесь достоверен (вкладка одна и видима).
 const domIsVisible = () => true;
 
+/** Свернуть всё: закрыть единственную вкладку и отключиться от CDP.
+ *  Вызывается в finally каждой команды, чтобы после работы не оставалось
+ *  ни вкладок, ни висящего websocket. Сам Chromium в контейнере гасит
+ *  сторож простоя (container-browser.sh watch). */
+async function cleanup() {
+  // Закрываем ТОЛЬКО свою помеченную вкладку. Раньше здесь закрывались все
+  // вкладки контекста и сам браузер — это убивало живую сессию владельца в GUI
+  // (http://localhost:3011), включая вход в Shopee.
+  try {
+    if (_page && !_page.isClosed()) await _page.close().catch(() => {});
+    else {
+      const ctx = _browser && _browser.contexts()[0];
+      if (ctx) {
+        for (const p of ctx.pages()) {
+          try {
+            if ((await p.evaluate(() => window.__marketContainerTab)) === 'shopee-container-1') {
+              await p.close().catch(() => {});
+            }
+          } catch { /* чужая */ }
+        }
+      }
+    }
+  } catch { /* уже закрыта */ }
+  // Отключаемся от CDP, но процесс Chromium оставляем жить.
+  try { if (_browser) await _browser.close().catch(() => {}); } catch { /* уже отключён */ }
+  _page = null; _browser = null;
+}
+
 module.exports = {
   runJS, runFile, json, jsonFile, go, autoScroll,
   stopServer: stop, start, stop, serverAlive, sleep, showTab, hideTab,
-  idleMs, markUse, cdpAlive, domIsVisible,
+  idleMs, markUse, cdpAlive, domIsVisible, cleanup,
 };

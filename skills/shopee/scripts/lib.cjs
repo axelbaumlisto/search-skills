@@ -19,15 +19,27 @@ const cookies = () => fs.readFileSync(COOKIE_FILE, 'utf8').split('\n')
   }));
 
 /** Open a page carrying the session and hand it to fn. Never patch navigator.webdriver here:
- *  Shopee's fingerprint detects the tampered getter and answers error 90309999. */
-async function withPage(fn, { headed = false } = {}) {
+ *  Shopee's fingerprint detects the tampered getter and answers error 90309999.
+ *
+ *  Поднимает СВОЙ браузер — поэтому обязан и закрыть его: finally внизу делает
+ *  close(), иначе процесс Playwright оставался жить со всеми вкладками. */
+async function withPage(fn, { headed = false, anon = false } = {}) {
   const browser = await PW.chromium.launch({ headless: !headed });
   try {
     const ctx = await browser.newContext({
       userAgent: UA, locale: R.locale, timezoneId: R.timezone, viewport: { width: 1440, height: 900 },
     });
-    await ctx.addCookies(cookies());
-    return await fn(await ctx.newPage());
+    // anon: чтение каталога без кук аккаунта, чтобы аккаунт не светился во втором
+    // браузере с другим отпечатком (UA, headless). Корзина и заказы так не читаются.
+    if (!anon) await ctx.addCookies(cookies());
+    const page = await ctx.newPage();
+    try {
+      return await fn(page);
+    } finally {
+      // закрываем вкладку и все её сестринские, затем контекст
+      try { for (const p of ctx.pages()) await p.close().catch(() => {}); } catch { /* уже закрыты */ }
+      try { await ctx.close().catch(() => {}); } catch { /* уже закрыт */ }
+    }
   } finally { await browser.close(); }
 }
 
@@ -73,4 +85,38 @@ const parseItem = (raw) => {
   };
 };
 
-module.exports = { R, COOKIE_FILE, UA, money, vnd, cookies, withPage, captureJson, parseItem };
+/** Перейти на URL ВНУТРИ страницы, а не CDP-командой Page.navigate.
+ *
+ *  Зачем. Замеры 30.11.2026 показали, что page.goto само по себе НЕ поднимает
+ *  капчу (A/B-тест: goto → ok, assign → ok). Блокировку давал протухший
+ *  risk-токен SPC_R_T_ID/SPC_R_T_IV — он восстанавливается только ручным
+ *  проходом проверки человеком.
+ *
+ *  Но assign всё равно оставляем основным путём: он не отличается от
+ *  обычного действия пользователя, дешевле и не ломает историю. goto — резерв.
+ *  Ждём именно свой URL: после assign старый документ ещё живёт, и ранний
+ *  чтение DOM вернёт содержимое ПРЕДЫДУЩЕЙ страницы. */
+async function nav(page, url, { timeout = 60000 } = {}) {
+  const target = String(url).split('#')[0];
+  const cur = page.url().split('#')[0];
+  if (cur === target) return 'already';
+
+  /* ПОЧЕМУ ЗДЕСЬ НЕТ ОЖИДАНИЯ ГОТОВНОСТИ DOM.
+
+     Замерено 30.11.2026: на /search Shopee через ~5 секунд САМ уводит на
+     /verify/traffic — независимо от того, пришли мы по page.goto или по
+     location.assign. Полезные данные (XHR search_items) приходят РАНЬШЕ.
+     Поэтому задача nav — только запустить переход и вернуть управление,
+     а ловить ответ должен captureJson по событию response (оно не требует
+     живого execution context).
+
+     Прошлая версия ждала document.readyState через page.evaluate — к этому
+     моменту документ уже сменялся редиректом, и мы получали
+     «Execution context was destroyed», теряя уже пойманный XHR. */
+  await page.evaluate((u) => { window.location.assign(u); }, url).catch(async () => {
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout }).catch(() => {});
+  });
+  return 'nav';
+}
+
+module.exports = { R, COOKIE_FILE, UA, money, vnd, cookies, withPage, captureJson, parseItem, nav };

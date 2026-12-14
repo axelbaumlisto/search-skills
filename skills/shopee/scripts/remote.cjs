@@ -120,4 +120,4 @@ const serverAlive = () => cdpAlive();
 const showTab = () => false;
 const hideTab = () => {};
 
-module.exports = { runJS, runFile, json, jsonFile, go, autoScroll, stopServer, serverAlive, sleep, showTab, hideTab };
+module.exports = { runJS, runFile, json, jsonFile, go, autoScroll, stopServer, serverAlive, sleep, showTab, hideTab, cleanup: async () => {} };

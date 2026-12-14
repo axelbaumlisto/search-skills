@@ -36,6 +36,15 @@ function realClick(el) {
     const sample = all.map((x) => norm(x.getAttribute('aria-label')) || norm(x.textContent)).filter(Boolean).slice(0, 25);
     return 'missing:' + JSON.stringify(sample);
   }
+  /* Вариант может быть РАСПРОДАН и тогда он существует, но не выбирается:
+     Shopee помечает его aria-disabled="true" (проверено 30.11.2026 на
+     D80 màu bạc у товара 43580766/4602307294). Раньше скилл кликал по нему,
+     ждал появления класса selection-box-selected, не дожидался — и сообщал
+     'кинtag не выбран', а вызывающий код повторял клик по кнопке корзины,
+     добавляя ЛИШНЮЮ единицу ДРУГОГО варианта. Теперь отказываем сразу. */
+  if (b.getAttribute('aria-disabled') === 'true' || b.disabled) {
+    return 'unavailable';
+  }
   if (/unselected/.test(b.className)) { return realClick(b); }
   return 'already';
 })()

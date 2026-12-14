@@ -1,18 +1,50 @@
 #!/usr/bin/env node
 /** Shopee CLI: search / item / cart. Region via SHOPEE_REGION=vn|th (regions.cjs).
  *  See SKILL.md for the anti-bot rules. */
-const { R, withPage, captureJson, parseItem, money } = require(`${__dirname}/lib.cjs`);
+const { R, withPage, captureJson, parseItem, money, nav } = require(`${__dirname}/lib.cjs`);
 const BROWSER = require(`${__dirname}/browser.cjs`);
 const { runJS, runFile, json, jsonFile, go, autoScroll, sleep, showTab, hideTab } = BROWSER;
-// В своём браузере (сервер, контейнер) отрисованный DOM достоверен: скрытых
-// вкладок там нет. У моста в Chrome владельца — наоборот, поэтому для него
-// остаётся отдельный живой режим.
-const DOM_SAFE = !!BROWSER.domSafe;
+/* Чтение каталога (search / item / reviews) по умолчанию идёт НАПРЯМУЮ с этой
+   машины отдельным headless-браузером, а не через браузер с входом в аккаунт.
+   Залогиненный браузер (контейнер, мост) нужен только корзине и заказам: каждое
+   чтение через него — лишняя загрузка страницы в сессии аккаунта (за 30.11.2026
+   в истории профиля контейнера набралось 257 визитов на Shopee и 21 уход на
+   /verify). Через залогиненный браузер чтение идёт только по --live или там,
+   где регион иначе не отдаёт данные (R.searchLive, Таиланд). */
 
 const argv = process.argv.slice(2);
 const cmd = argv[0];
 const flag = (n) => argv.includes(`--${n}`);
 const val = (n, d = null) => { const i = argv.indexOf(`--${n}`); return i > -1 && argv[i + 1] ? argv[i + 1] : d; };
+/* Корзина в контейнере — только настоящими нажатиями (hands.cjs / hand-cart.cjs).
+   Нажатия, подставленные через отладчик, Shopee отклоняет: 30.11.2026 такой клик по товару
+   дал 90309999 и /verify за секунду, а настоящий указатель в той же сессии прошёл удаление
+   и добавление всей корзины. SHOPEE_HANDS=0 возвращает старый путь — только для отладки. */
+const HANDS = BROWSER.driverName === 'container' && process.env.SHOPEE_HANDS !== '0';
+const handCart = () => require(`${__dirname}/hand-cart.cjs`);
+/* Заказы через интерфейс (меню аккаунта) и их разбор — тем же кодом, что и раньше,
+   просто текст читается со страницы, открытой нажатиями. */
+const handOrders = async (type) => {
+  const h = handCart();
+  const r = await h.ordersRead({ type });
+  const list = dedupe(parseOrders(r));
+  return { region: R.code, source: 'hands-dom', type: type === null ? 'all' : type, orders: list.length,
+    note: r.note || null, list };
+};
+/* Прямое чтение с этой машины отдельным headless-браузером (withPage) с контейнером выключено
+   по умолчанию. Наблюдение 01.12.2026: один такой запрос в 10:35 (без кук аккаунта, получил
+   90309999), и через 9 минут первый же за день поиск в контейнере, набранный настоящей
+   клавиатурой, за секунду ушёл на /verify/captcha — хотя накануне вечером такой же поиск прошёл.
+   Одно наблюдение не доказательство, но каждая проверка стоит владельцу ручной капчи, поэтому
+   прямой путь — только осознанно, флагом --headless. */
+/* Почему по умолчанию выключено: 01.12.2026 один прямой запрос с этой машины (без кук аккаунта,
+   получил 90309999), и после него оба поиска в контейнере сразу уходили на /verify/captcha, хотя
+   накануне такой же поиск прошёл. Причина не доказана, но каждая проверка стоит владельцу ручной
+   капчи. Осознанно включить: --headless. */
+const DIRECT_OFF = (cmd) => `${cmd}: с контейнером по умолчанию выключено — прямой запрос с этой машины, `
+  + 'похоже, сбивает сессию контейнера (см. SKILL.md). Осознанно включить: --headless';
+// --anon: читать каталог без кук аккаунта (см. комментарий выше про прямое чтение).
+const ANON = flag('anon') || process.env.SHOPEE_ANON === '1';
 const out = (o) => {
   const text = JSON.stringify(o, null, 2);
   const file = val('json');
@@ -116,13 +148,29 @@ async function liveSearch(keyword, sort, min, max, limit, page0) {
   return out({ region: R.code, currency: R.currency, source: 'live-dom', keyword, sort, page: page0, returned: items.length, items });
 }
 
+/** Поиск в контейнере настоящими нажатиями: запрос набирается в поле поиска Shopee, карточки
+ *  читаются со страницы. Только обычный поиск, первая страница: сортировка, фильтр цены и
+ *  листание — это отдельные нажатия по интерфейсу, они ещё не сделаны. Каждый вызов — загрузка
+ *  страницы выдачи в сессии аккаунта; серия таких вызовов вызывает проверку (см. SKILL.md). */
+async function handSearch(keyword, sort, min, max, limit, page0) {
+  if (sort !== 'relevancy' || min || max || page0) {
+    throw new Error('поиск нажатиями умеет только обычную выдачу, первую страницу: --sort/--min/--max/--page не переведены. '
+      + 'Прямое чтение с куками аккаунта — флаг --headless');
+  }
+  const r = await handCart().searchRead({ keyword, want: flag('ads') ? limit : limit * 3 });
+  if (!r.cards.length) throw new Error('в выдаче не прочиталось ни одной карточки');
+  const rows = flag('ads') ? r.cards : r.cards.filter((c) => c.organic);
+  const items = rows.map(parseCard).filter((i) => i.name).slice(0, limit);
+  return out({ region: R.code, currency: R.currency, source: 'hands-dom', keyword: r.typed, sort, page: 0, cards_seen: r.cards.length, returned: items.length, items });
+}
+
 async function search() {
   const keyword = argv[1];
   if (!keyword) throw new Error('search needs a keyword');
   const sort = val('sort', 'relevancy'); const min = val('min'); const max = val('max');
   const limit = Number(val('limit', 20)); const page0 = Number(val('page', 0));
-  const domOK = DOM_SAFE && !flag('headless');
-  if (flag('live') || ((R.searchLive || domOK) && !flag('headless'))) return liveSearch(keyword, sort, min, max, limit, page0);
+  if (HANDS && !flag('headless')) return handSearch(keyword, sort, min, max, limit, page0);
+  if (flag('live') || (R.searchLive && !flag('headless'))) return liveSearch(keyword, sort, min, max, limit, page0);
   const url = searchUrl(keyword, sort, min, max, page0);
   // the page fires an unfiltered search first — only accept the XHR carrying our params
   const must = [BY[sort] || BY.relevancy, ...(min ? [`price_min=${min}`] : []), ...(max ? [`price_max=${max}`] : [])];
@@ -131,12 +179,12 @@ async function search() {
     const cap = captureJson(page,
       (r) => r.url().includes('/api/v4/search/search_items') && must.every((m) => decodeURIComponent(r.url()).includes(m)),
       (j) => (Array.isArray(j.items) && j.items.length ? j : null));
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await nav(page, url);
     const p = await cap.wait();
     if (!p) throw new Error('no search_items payload — session expired or anti-bot');
     const items = p.items.slice(0, limit).map(parseItem).filter((i) => i.name);
     return out({ region: R.code, currency: R.currency, keyword, sort, page: page0, total_count: p.total_count, returned: items.length, items });
-  }, { headed: flag('headed') });
+  }, { headed: flag('headed'), anon: ANON });
 }
 
 /** Product page read from the live Chrome — same reason as liveSearch. */
@@ -157,10 +205,18 @@ async function liveItem(url) {
 async function item() {
   const url = argv[1];
   if (!url) throw new Error('item needs a product url');
-  if (flag('live') || ((R.searchLive || DOM_SAFE) && !flag('headless'))) return liveItem(url);
+  /* С контейнером карточка читается с уже открытой страницы (из корзины или выдачи),
+     без перехода по адресу: go() на Shopee запрещён (см. container.cjs — прямой
+     переход давал /verify, клик по карточке — нет). Карточку надо чем-то открыть:
+     из корзины — `open <row>`, либо она откроется сама как часть `add`. */
+  if (HANDS && !flag('headless')) {
+    const p = handCart().parseProduct(url);
+    return out(await handCart().readPdp({ ...p, query: val('query') || p.query }));
+  }
+  if (flag('live') || (R.searchLive && !flag('headless'))) return liveItem(url);
   return withPage(async (page) => {
     const cap = captureJson(page, (r) => /\/api\/v4\/(pdp\/get_pc|item\/get)/.test(r.url()), (j) => j?.data?.item || null);
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await nav(page, url);
     const d = await cap.wait();
     if (!d) throw new Error('no pdp payload');
     // some pdp responses omit the title; the tab title carries it
@@ -176,7 +232,7 @@ async function item() {
       models: (d.models || []).map((m) => ({ name: m.name, modelid: m.modelid, [R.priceKey('price')]: money(m.price), stock: m.stock })),
       ...(flag('desc') ? { description: desc || null } : {}),
     });
-  }, { headed: flag('headed') });
+  }, { headed: flag('headed'), anon: ANON });
 }
 
 /* ---- live-browser commands: Shopee blocks cart writes from any automated browser ---- */
@@ -193,6 +249,7 @@ async function ensureCart() {
  *  cart when the cart is full is the worse failure of the two, so we only believe zero once
  *  Shopee itself says the cart is empty. */
 async function cartCmd() {
+  if (HANDS) return out(await handCart().cart());
   await ensureCart();
   let rows = await liveRows();
   for (let attempt = 0; !rows.length && attempt < 3; attempt++) {
@@ -209,6 +266,12 @@ async function add() {
   const url = argv[1];
   if (!url) throw new Error('add needs a product url');
   const want = argv.reduce((a, v, i) => (v === '--variant' && argv[i + 1] ? [...a, argv[i + 1]] : a), []);
+  if (HANDS) {
+    // До карточки идём через интерфейс: открытая вкладка с товаром либо поиск вводом (--query,
+    // а без него — слова из адреса товара) и клик по карточке в выдаче. По адресу не ходим.
+    const p = handCart().parseProduct(url);
+    return out(await handCart().add({ shopid: p.shopid, itemid: p.itemid, query: val('query') || p.query, variants: want, qty: Number(val('qty', 1)), pages: Number(val('pages', 1)) }));
+  }
   const qty = Number(val('qty', 1));
   // Writes need a foreground tab: Chrome throttles background tabs and Shopee's
   // variant buttons swallow the click without changing state. Reads are unaffected.
@@ -238,16 +301,30 @@ async function add() {
     }
   }
   const picked = [];
+  const unavailable = [];
   for (const label of want) {
-    picked.push(`${label}:${await runFile('pick_one', { LABEL: JSON.stringify(label) })}`);
+    const r = await runFile('pick_one', { LABEL: JSON.stringify(label) });
+    picked.push(`${label}:${r}`);
+    // 'unavailable' = вариант распродан (aria-disabled="true"). Повторять
+    // клик бессмысленно, а вредно: ретрай промахивался по кнопке корзины и
+    // добавлял лишнюю единицу ДРУГОГО варианта (так d50 vàng стало 3 шт).
+    if (r === 'unavailable') unavailable.push(label);
     await sleep(2000);
+  }
+  if (unavailable.length) {
+    throw new Error(`variants unavailable (sold out): ${JSON.stringify(unavailable)}`);
   }
   let selected = await jsonFile('selected');
   for (const label of want) {
     if (selected.includes(label)) continue;
-    picked.push(`${label}:retry-${await runFile('pick_one', { LABEL: JSON.stringify(label) })}`);
+    const r = await runFile('pick_one', { LABEL: JSON.stringify(label) });
+    if (r === 'unavailable') unavailable.push(label);
+    picked.push(`${label}:retry-${r}`);
     await sleep(2000);
     selected = await jsonFile('selected');
+  }
+  if (unavailable.length) {
+    throw new Error(`variants unavailable (sold out): ${JSON.stringify(unavailable)}`);
   }
   if (!want.every((l) => selected.includes(l))) {
     if (noVariantUI) picked.push('no-variant-ui:continue');
@@ -281,6 +358,7 @@ async function add() {
 
 /** qty <row> <count> */
 async function qty() {
+  if (HANDS) return out(await handCart().qty(Number(argv[1]), Number(argv[2])));
   const idx = Number(argv[1]); const target = Number(argv[2]);
   if (Number.isNaN(idx) || Number.isNaN(target)) throw new Error('usage: qty <row> <count>');
   await ensureCart();
@@ -295,6 +373,7 @@ async function qty() {
 
 /** rm <row> */
 async function rm() {
+  if (HANDS) return out(await handCart().rm(Number(argv[1])));
   const idx = Number(argv[1]);
   if (Number.isNaN(idx)) throw new Error('usage: rm <row>');
   await ensureCart();
@@ -305,6 +384,19 @@ async function rm() {
   out({ action: 'rm', row: idx, clicked, confirmed, rows: await liveRows() });
 }
 
+/** open <row> — открыть товар строки корзины в соседней вкладке (средний клик по названию). */
+async function openCmd() {
+  if (!HANDS) throw new Error('open работает только с SHOPEE_BROWSER=container (настоящие нажатия)');
+  const idx = Number(argv[1]); if (Number.isNaN(idx)) throw new Error('usage: open <row>');
+  return out(await handCart().openRow(idx));
+}
+
+/** clear — удалить из корзины всё: «Select All» → «Delete» → подтверждение. Только настоящими нажатиями. */
+async function clearCmd() {
+  if (!HANDS) throw new Error('clear работает только с SHOPEE_BROWSER=container (настоящие нажатия)');
+  return out(await handCart().clear());
+}
+
 /** reviews <product-url> [--pages N] — captures the page's own /api/v4/item/get_ratings XHRs.
  *  A scripted fetch to that endpoint is refused (business: "Rating"), same as search.
  *  NB: the live endpoint is /api/v2/item/get_ratings — v4 is gone. */
@@ -312,6 +404,11 @@ async function reviews() {
   const url = argv[1];
   if (!url) throw new Error('reviews needs a product url');
   const pages = Number(val('pages', 3));
+  /* С контейнером отзывы читаются с уже открытой карточки — без перехода по адресу. */
+  if (HANDS && !flag('headless') && !flag('live')) {
+    const p = handCart().parseProduct(url);
+    return out(await handCart().readReviews({ ...p, query: val('query') || p.query, stars: val('stars') }));
+  }
 
   if (flag('live') || (R.searchLive && !flag('headless'))) {
     // live Chrome: lets us switch star filters and read low-star reviews, which the
@@ -342,7 +439,7 @@ async function reviews() {
         }
       } catch (e) { if (process.env.SHOPEE_DEBUG) console.error(' rating-parse-fail:', e.message); }
     });
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await nav(page, url);
     for (let i = 0; i < 14; i++) { await page.mouse.wheel(0, 1200); await page.waitForTimeout(900); }
     const stars = val('stars');
     if (stars) {
@@ -365,7 +462,7 @@ async function reviews() {
       stars_histogram: seen.reduce((a, r) => ({ ...a, [r.stars]: (a[r.stars] || 0) + 1 }), {}),
       reviews: withText,
     });
-  }, { headed: flag('headed') });
+  }, { headed: flag('headed'), anon: ANON });
 }
 
 /** orders [--query WORD] [--pages N] [--type all|completed|cancelled]
@@ -374,6 +471,15 @@ async function reviews() {
 async function orders() {
   const type = val('type', 'all');
   const q = (val('query') || '').toLowerCase();
+  /* С контейнером заказы открываются через меню аккаунта — без перехода по адресу. */
+  if (HANDS && !flag('headless')) {
+    if (q) throw new Error('orders --query с контейнером ещё не переведён на нажатия: поле поиска истории '
+      + 'это React-контрол, и его надо набирать руками, как поиск в каталоге. Без --query читается '
+      + 'первый экран заказов (список листается вниз) — им и пользуйся.');
+    const TYPES = { all: null, completed: 3, cancelled: 4, unpaid: 9, toship: 7, receive: 8 };
+    const t = TYPES[type] === undefined ? null : TYPES[type];
+    return out(await handOrders(t));
+  }
   // With a query, use Shopee's own search box: it covers the whole history server-side,
   // which paging cannot (30 orders over 6 pages still missed a 2024 one).
   if (q) {
@@ -507,6 +613,7 @@ function dedupe(list) {
 
 /** order <order-id|url> — one Order Detail page: money, timeline, carrier, address. */
 async function order() {
+  if (HANDS && !flag('headless')) throw new Error(DIRECT_OFF('order'));
   const a = argv[1];
   if (!a) throw new Error('usage: order <order-id|url>');
   const url = /^https?:/.test(a) ? a : `${R.base}/user/purchase/order/${a}?type=9999`;
@@ -543,9 +650,13 @@ async function order() {
 }
 
 async function cartHeadless() {
+  /* С контейнером эта команда бессмысленна: корзина по одним кукам приходит пустой, даже когда
+     она полная (проверено многократно), а живой сессии контейнера она не видит вообще. Раньше она
+     молча возвращала «items: 0» и это читалось как «корзина пуста». */
+  if (HANDS) throw new Error('cart-headless с контейнером не работает: по кукам корзина приходит пустой, даже когда она полная. Читать корзину: cart');
   return withPage(async (page) => {
     const cap = captureJson(page, (r) => /\/api\/v4\/cart\/(get|list)/.test(r.url()), (j) => (j?.error === 0 ? (j.data || j) : null));
-    await page.goto(`${R.base}/cart`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await nav(page, `${R.base}/cart`);
     const c = await cap.wait();
     if (!c) throw new Error('no cart payload');
     const rows = (c.shop_orders || []).flatMap((s) => (s.items || []).map((i) => ({
@@ -559,8 +670,10 @@ async function cartHeadless() {
   }, { headed: flag('headed') });
 }
 
-/** probe <product-url> — какие узлы карточка считает вариантами (диагностика выбора) */
+/** probe <product-url> — какие узлы карточка считает вариантами (диагностика выбора).
+ *  Работает на старом пути (нужен переход по адресу), поэтому с контейнером только по --headless. */
 async function probe() {
+  if (HANDS && !flag('headless')) throw new Error(DIRECT_OFF('probe'));
   const url = argv[1];
   if (!url) throw new Error('probe needs a product url');
   await go(url);
@@ -569,6 +682,14 @@ async function probe() {
   return out(JSON.parse(raw));
 }
 
-const CMDS = { search, item, reviews, orders, order, cart: cartCmd, 'cart-headless': cartHeadless, add, qty, rm, probe };
+const CMDS = { search, item, reviews, orders, order, cart: cartCmd, 'cart-headless': cartHeadless, add, clear: clearCmd, open: openCmd, qty, rm, probe };
+// Гигиена вкладок — часть контракта скилла, не опция.
+// Каждая команда оставляет после себя ноль вкладок: cleanup() закрывает
+// единственную рабочую вкладку и отключается от CDP. macOS упирается в лимит
+// открытых файлов на сотнях вкладок, и браузер начинает душить весь ноут.
 (CMDS[cmd] || (async () => { console.error('usage: shopee.cjs search|item|cart …'); process.exit(2); }))()
-  .catch((e) => { console.error('FAIL:', e.message); process.exit(1); });
+  .then((r) => r)
+  .catch((e) => { console.error('FAIL:', e.message); process.exitCode = 1; })
+  .finally(async () => {
+    try { await BROWSER.cleanup(); } catch { /* браузер уже мог быть погашен */ }
+  });

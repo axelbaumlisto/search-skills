@@ -107,4 +107,4 @@ async function autoScroll({ steps = 10, everyMs = 700, px = 1400 } = {}) {
   await sleep(steps * everyMs + 2500);
 }
 
-module.exports = { runJS, runFile, json, jsonFile, go, autoScroll, stopServer, serverAlive, sleep, showTab, hideTab };
+module.exports = { runJS, runFile, json, jsonFile, go, autoScroll, stopServer, serverAlive, sleep, showTab, hideTab, cleanup: async () => {} };
