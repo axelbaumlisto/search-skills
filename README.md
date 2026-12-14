@@ -18,7 +18,7 @@ machine configuration stay outside this repository.
 | [meta-vn](skills/meta-vn/SKILL.md) | Vietnam kitchen equipment prices and specifications | public catalogue HTML |
 | [gmail](skills/gmail/SKILL.md) | read mail and prepare drafts, never send | official Gmail API, restricted OAuth scopes |
 | [vietqr](skills/vietqr/SKILL.md) | render Vietnamese bank transfer QR | official VietQR image service |
-| [threads](skills/threads/SKILL.md) | current public discussions and controlled publishing | official Threads API |
+| [threads](skills/threads/SKILL.md) | current public discussions, trends and controlled publishing | official Threads API + logged-in browser for other people's posts |
 | [suppliers-vn](skills/suppliers-vn/SKILL.md) / [search-agent](skills/search-agent/SKILL.md) | route supplier and multi-source local searches | composes sibling skills |
 
 No scraping farm, no proxies, no account farms: every skill is a thin, paced
