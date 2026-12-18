@@ -210,8 +210,10 @@ async function item() {
      переход давал /verify, клик по карточке — нет). Карточку надо чем-то открыть:
      из корзины — `open <row>`, либо она откроется сама как часть `add`. */
   if (HANDS && !flag('headless')) {
+    /* Тоже без поиска по слагу: item читает уже открытую карточку либо ищет только по
+       явному --query (18.12.2026 — та же причина, что у add: поиск из слага выбивал /verify). */
     const p = handCart().parseProduct(url);
-    return out(await handCart().readPdp({ ...p, query: val('query') || p.query }));
+    return out(await handCart().readPdp({ ...p, query: val('query') || null }));
   }
   if (flag('live') || (R.searchLive && !flag('headless'))) return liveItem(url);
   return withPage(async (page) => {
@@ -267,10 +269,16 @@ async function add() {
   if (!url) throw new Error('add needs a product url');
   const want = argv.reduce((a, v, i) => (v === '--variant' && argv[i + 1] ? [...a, argv[i + 1]] : a), []);
   if (HANDS) {
-    // До карточки идём через интерфейс: открытая вкладка с товаром либо поиск вводом (--query,
-    // а без него — слова из адреса товара) и клик по карточке в выдаче. По адресу не ходим.
+    /* До карточки идём через интерфейс: уже открытая вкладка с товаром ЛИБО карточка из
+       выдачи. По адресу не ходим.
+       ВАЖНО (18.12.2026): без --query НЕ ищем по словам из адреса товара. Раньше `query`
+       брался из слага карточки и каждый `add` без --query запускал новый поиск в поле
+       Shopee — серия таких поисков за полчаса выбила /verify/captcha. Теперь поиск
+       только по явному --query; без него — только уже открытая вкладка (её открывает
+       `open <row>` из корзины или предыдущий add). */
     const p = handCart().parseProduct(url);
-    return out(await handCart().add({ shopid: p.shopid, itemid: p.itemid, query: val('query') || p.query, variants: want, qty: Number(val('qty', 1)), pages: Number(val('pages', 1)) }));
+    const q = val('query');
+    return out(await handCart().add({ shopid: p.shopid, itemid: p.itemid, query: q || null, variants: want, qty: Number(val('qty', 1)), pages: Number(val('pages', 1)) }));
   }
   const qty = Number(val('qty', 1));
   // Writes need a foreground tab: Chrome throttles background tabs and Shopee's
