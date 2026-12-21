@@ -2,7 +2,7 @@
 const { orders, filter, search, cart, addToCart, removeFromCart, CUR, TABS } = require('./lazada.cjs');
 
 function args(argv) {
-  const o = { cmd: argv[0] || 'orders', query: null, pages: 10, pageSize: 100, tab: 'ALL', json: false, sort: null };
+  const o = { cmd: argv[0] || 'orders', query: null, pages: 10, pageSize: 100, tab: 'ALL', json: false, sort: null, match: null };
   for (let i = 1; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--query' || a === '-q') o.query = argv[++i];
@@ -12,6 +12,7 @@ function args(argv) {
     else if (a === '--json') o.json = true;
     else if (a === '--sort') o.sort = argv[++i];   // priceasc | pricedesc | pop
     else if (a === '--qty') o.qty = Number(argv[++i]);
+    else if (a === '--match') o.match = argv[++i];
     else if (a === '--remove') o.remove = argv[++i];
     else if (!o.query) o.query = a;
   }
@@ -53,7 +54,7 @@ function table(items) {
     return;
   }
   if (o.cmd === 'add') {
-    const r = await addToCart(o.query, { qty: o.qty || 1 });
+    const r = await addToCart(o.query, { qty: o.qty || 1, match: o.match || null });
     if (o.json) { console.log(JSON.stringify(r, null, 2)); return; }
     console.log(r.confirmed
       ? `добавлено в корзину (x${r.qty}): ${r.url}`

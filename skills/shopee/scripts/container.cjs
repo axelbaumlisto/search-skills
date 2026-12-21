@@ -341,6 +341,7 @@ async function cleanup() {
 }
 
 module.exports = {
+  getPage: page,
   runJS, runFile, json, jsonFile, go, autoScroll,
   stopServer: stop, start, stop, serverAlive, sleep, showTab, hideTab,
   idleMs, markUse, cdpAlive, domIsVisible, cleanup,

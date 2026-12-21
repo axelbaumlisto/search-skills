@@ -83,7 +83,7 @@ $S/lazada.sh orders --pages 2                    # fewer requests, faster
 $S/lazada.sh orders --tab TO_SHIP                # ALL TO_PAY TO_SHIP TO_RECEIVE TO_REVIEW
 $S/lazada.sh orders --json                       # machine-readable
 $S/lazada.sh search "portable monitor touch"     # catalogue search
-$S/lazada.sh search "..." --sort priceasc        # priceasc | pricedesc | pop
+$S/lazada.sh add "<url>" --match "assam black tea"  # слова для поиска (если в ссылке нет слага)
 $S/lazada.sh cart                                # what is in the cart
 $S/lazada.sh add "<url or pdp-id>" --qty 2       # put an item in the cart
 $S/lazada.sh cart --remove 2                     # drop line 2
@@ -123,9 +123,16 @@ Ultron payload with per-component signatures; sync with `page` does the same job
 
 ## Cart, and what bites there
 
-`add` takes a full URL, a `pdp-i123...` slug or a bare id. The page is opened, the
-quantity stepper is clicked `qty - 1` times, then the button is pressed and the
-`Added to cart successfully` toast is checked.
+`add` takes a full URL, a `pdp-i123...` slug or a bare id. Всё через интерфейс:
+поиск в поле `#q` (запрос — слаг ссылки или `--match`), клик по карточке с этим id,
+потом `qty - 1` раз степпер, кнопка и проверка тоста `Added to cart successfully`.
+
+**Прямые адреса запрещены (правило владельца, 21.12.2026).** Никаких
+`location.assign('catalog/?q=...')` / перехода по `pdp-i…` — только поле поиска,
+карточки, кнопки и ссылки в шапке. Отсюда следствия:
+- `--sort` (priceasc/pricedesc/pop) больше НЕ работает: сортировка была параметром URL;
+- `orders` открывается кликом по `My Orders` в шапке, корзина — по значку `.lzd-nav-cart`;
+- единственный `goto` — на главную `https://www.lazada.vn/`, когда вкладка на about:blank.
 
 **Page JS cannot see Node functions.** `realClickInDoc` lives in `lazada.cjs`; every
 `runJS` that clicks must carry its source (`CLICK_SRC`). Without it the page throws

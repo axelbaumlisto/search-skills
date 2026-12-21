@@ -97,14 +97,91 @@ const TABS = ['ALL', 'TO_PAY', 'TO_SHIP', 'TO_RECEIVE', 'TO_REVIEW'];
 // Регион проверяем по TLD, а не по слову «lazada»: вкладка lazada.vn проходила
 // проверку и все запросы Таиланда уходили в .vn — API отвечал HTML логина.
 const GOOD_TLD = REGION === 'th' ? '.co.th' : '.vn';
-async function ensurePage() {
-  const here = String(await bridge.runJS('location.host')) || '';
-  if (!here.endsWith(GOOD_TLD)) {
-    await bridge.go(ORDERS_URL, 14000);
-    return;
+
+/* ---------- Хождение по интерфейсу, без адресов ----------
+ * Правило владельца (21.12.2026): по Lazada НЕ ходим прямыми адресами — только
+ * поле поиска, карточки, кнопки и ссылки в шапке. location.assign('catalog/?q=...')
+ * — это то же самое, что ввести адрес в строку. Единственное исключение —
+ * стартовая главная (мы и так на about:blank после чистки вкладки).
+ */
+const SITE = `https://${SHOP_HOST}/`;
+
+async function uiPage() {
+  if (typeof bridge.getPage !== 'function') {
+    throw new Error('нужен контейнерный драйвер (SHOPEE_BROWSER=container) — только он отдаёт объект страницы');
   }
-  const p = String(await bridge.runJS('location.pathname')) || '';
-  if (!p.includes('/customer/order')) await bridge.go(ORDERS_URL, 12000);
+  return await bridge.getPage();
+}
+
+/** Стоим на своём домене; если нет — заходим на главную (не на адрес страницы). */
+async function uiEnsureSite(p) {
+  const host = await p.evaluate(() => location.host).catch(() => '');
+  if (host.endsWith(GOOD_TLD)) return;
+  await p.goto(SITE, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await bridge.sleep(3500);
+}
+
+/** Поиск через поле в шапке: клик по #q → набрать → Enter → дождаться карточек. */
+async function uiSearch(p, query) {
+  let inp = await p.$('#q').catch(() => null);
+  if (!inp) {
+    await p.goto(SITE, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await bridge.sleep(3000);
+    inp = await p.$('#q').catch(() => null);
+  }
+  if (!inp) throw new Error('нет поля поиска #q на Lazada');
+  await inp.click({ timeout: 8000 }).catch(() => {});
+  await bridge.sleep(200);
+  await p.keyboard.press('Control+A').catch(() => {});
+  await p.keyboard.type(String(query));
+  await bridge.sleep(250);
+  await p.keyboard.press('Enter');
+  for (let i = 0; i < 40; i++) {
+    await bridge.sleep(700);
+    const n = await p.evaluate(() => document.querySelectorAll('[data-qa-locator=product-item]').length).catch(() => 0);
+    if (n > 0) { await bridge.sleep(1200); return n; }
+  }
+  throw new Error(`выдача Lazada по «${query}» не появилась за 28 с`);
+}
+
+/** Открыть карточку товара кликом: если не на ней — ищем по названию из слага
+ *  ссылки и кликаем по карточке с этим id. */
+async function uiOpenProduct(p, url, match = null) {
+  const here = await p.evaluate(() => location.href).catch(() => '');
+  const id = (String(url).match(/-i(\d+)/) || [])[1];
+  if (id && here.includes(`-i${id}`)) return;                       // уже на карточке
+  const slug = (String(url).match(/\/([^/]+?)-i\d+/) || [])[1] || '';
+  const slugQ = slug && slug !== 'pdp' ? slug.replace(/-/g, ' ') : '';
+  const q = match || slugQ;
+  if (!q) throw new Error(`у ссылки ${url} нет названия в адресе — дай слова для поиска: --match "<запрос>"`);
+  await uiSearch(p, q);
+  const sel = `a[href*="-i${id}"]`;
+  const n = await p.evaluate((s) => document.querySelectorAll(s).length, sel).catch(() => 0);
+  if (!n) throw new Error(`товар i${id} не нашёлся в выдаче по «${q}» — открой карточку руками`);
+  await p.click(sel, { timeout: 8000 });
+  for (let i = 0; i < 30; i++) {
+    await bridge.sleep(600);
+    const u = await p.evaluate(() => location.href).catch(() => '');
+    if (u.includes(`-i${id}`)) { await bridge.sleep(2500); return; }
+  }
+  throw new Error(`после клика по карточке i${id} не открылась страница товара`);
+}
+
+async function ensurePage() {
+  const p = await uiPage();
+  await uiEnsureSite(p);
+  const here = String(await p.evaluate(() => location.href).catch(() => '')) || '';
+  if (here.includes('/customer/order')) return;
+  // ссылка на заказы в шапке (My Orders / Track my order)
+  const link = await p.$('a[href*="customer/order/index"]');
+  if (!link) throw new Error('нет ссылки на заказы в шапке — открой My Orders руками');
+  await link.click();
+  for (let i = 0; i < 30; i++) {
+    await bridge.sleep(600);
+    const u = String(await p.evaluate(() => location.href).catch(() => '')) || '';
+    if (u.includes('/customer/order')) { await bridge.sleep(1500); return; }
+  }
+  throw new Error('после клика по «My Orders» страница заказов не открылась');
 }
 
 /** Один запрос страницы заказов. runJS отдаёт результат синхронно, поэтому
@@ -230,10 +307,10 @@ function filter(items, query) {
  */
 async function search(query, { sort = null, limit = 20 } = {}) {
   const fs = require('fs');
-  const url = `https://${SHOP_HOST}/catalog/?q=${encodeURIComponent(query)}`
-    + (sort ? `&sort=${sort}` : '');
-  await bridge.go(url, 16000);
-  await bridge.sleep(3500);
+  const p = await uiPage();
+  await uiEnsureSite(p);
+  await uiSearch(p, query);
+  if (sort) console.error('sort не поддержан: сортировка была параметром прямого URL, теперь только интерфейс');
   const reader = fs.readFileSync(path.join(__dirname, 'js/search_read.js'), 'utf8');
   const cards = JSON.parse(String(await bridge.runJS(reader)) || '[]');
   return cards.map(parseCard).filter((x) => x.name).slice(0, limit);
@@ -279,10 +356,21 @@ function productUrl(target) {
 /** Содержимое корзины. */
 async function cart() {
   const fs = require('fs');
-  const here = String(await bridge.runJS('location.href')) || '';
+  const p = await uiPage();
+  await uiEnsureSite(p);
+  const here = String(await p.evaluate(() => location.href).catch(() => '')) || '';
   if (!here.includes('cart.lazada')) {
-    await bridge.go(CART_URL, 16000);
-    await bridge.sleep(6000);
+    // значок корзины в шапке: сам <a> нулевого размера (иконка фоном), поэтому
+    // кликаем по его видимому контейнеру .lzd-nav-cart
+    const btn = (await p.$('.lzd-nav-cart').catch(() => null)) || (await p.$('a[href*="cart.lazada"]').catch(() => null));
+    if (!btn) throw new Error('нет значка корзины в шапке — открой корзину руками');
+    await btn.click();
+    for (let i = 0; i < 30; i++) {
+      await bridge.sleep(600);
+      const u = String(await p.evaluate(() => location.href).catch(() => '')) || '';
+      if (u.includes('cart.lazada')) { await bridge.sleep(2500); break; }
+      if (i === 29) throw new Error('корзина Lazada не открылась после клика по значку');
+    }
   }
   const reader = fs.readFileSync(path.join(__dirname, 'js/cart_read.js'), 'utf8');
   return JSON.parse(String(await bridge.runJS(reader)) || '{"items":[]}');
@@ -296,10 +384,12 @@ async function cart() {
  *  Подтверждение — всплывающее «Added to cart successfully», сетевого ответа
  *  перехватить нельзя: запрос уходит мимо fetch и XHR.
  */
-async function addToCart(target, { qty = 1 } = {}) {
+async function addToCart(target, { qty = 1, match = null } = {}) {
   const url = productUrl(target);
-  await bridge.go(url, 16000);
-  await bridge.sleep(6000);
+  const p = await uiPage();
+  await uiEnsureSite(p);
+  await uiOpenProduct(p, url, match);
+  await bridge.sleep(1500);
 
   if (qty > 1) {
     await bridge.runJS(`(function(){ ${CLICK_SRC}
