@@ -41,6 +41,10 @@ const IDLE_MIN = Number(process.env.SHOPEE_CONTAINER_IDLE_MIN || 10);
 const CHROME = '/usr/bin/chromium';
 const STATE_DIR = path.join(os.homedir(), '.cache', 'search-skills');
 const STATE = path.join(STATE_DIR, 'container-browser.json');
+// Метка своей вкладки. Живёт в window.name: оно переживает навигацию
+// (addInitScript при connectOverCDP после перехода НЕ срабатывает — замерено
+// 21.12.2026: вкладка теряла метку, page() создавал новую, вкладки копились).
+const OWN_MARK = 'shopee-container-1';
 
 const docker = (args, opts = {}) => execFileSync('docker', args, { stdio: 'pipe', timeout: 60000, ...opts }).toString().trim();
 
@@ -181,15 +185,22 @@ async function page() {
   // ЖЁСТКО ОДНА СВОЯ ВКЛАДКА: переиспользуем помеченную, иначе создаём новую.
   // Чужие вкладки НЕ ТРОГАЕМ: в GUI контейнера владелец держит свою сессию
   // (Shopee/Lazada), и закрытие его вкладок = потеря работы.
-  let keep = null;
+  const mine = [];
   for (const p of ctx.pages()) {
     try {
-      if (!keep && (await p.evaluate(() => window.__marketContainerTab)) === 'shopee-container-1') keep = p;
+      const v = await p.evaluate((m) => (window.__marketContainerTab === m || window.name === m) ? '1' : '', OWN_MARK);
+      if (v === '1') mine.push(p);
     } catch { /* чужая или закрывающаяся */ }
   }
-  if (keep) { _page = keep; return _page; }
+  if (mine.length) {
+    // свои лишние (от упавших запусков) закрываем — остаётся одна вкладка
+    for (const extra of mine.slice(1)) await extra.close().catch(() => {});
+    _page = mine[0];
+    return _page;
+  }
   _page = await ctx.newPage();
-  await _page.addInitScript(() => { window.__marketContainerTab = 'shopee-container-1'; });
+  await _page.addInitScript(() => { window.__marketContainerTab = 'shopee-container-1'; window.name = 'shopee-container-1'; });
+  await _page.evaluate(() => { window.__marketContainerTab = 'shopee-container-1'; window.name = 'shopee-container-1'; }).catch(() => {});
   return _page;
 }
 
@@ -272,9 +283,12 @@ async function go(url, settleMs = 13000) {
   for (let i = 0; i < 20; i++) {
     const len = await p.evaluate(() => document.body ? document.body.innerText.length : 0)
       .catch(() => 0);
-    if (len > 120) return target;
+    if (len > 120) break;
     await sleep(250);
   }
+  // Метка могла пропасть при переходе — возвращаем её на место, иначе
+  // следующий вызов создаст ещё одну вкладку.
+  await p.evaluate((m) => { window.__marketContainerTab = m; window.name = m; }, OWN_MARK).catch(() => {});
   return target;
 }
 
@@ -313,7 +327,7 @@ async function cleanup() {
       if (ctx) {
         for (const p of ctx.pages()) {
           try {
-            if ((await p.evaluate(() => window.__marketContainerTab)) === 'shopee-container-1') {
+            if ((await p.evaluate((m) => window.__marketContainerTab === m || window.name === m, OWN_MARK))) {
               await p.close().catch(() => {});
             }
           } catch { /* чужая */ }

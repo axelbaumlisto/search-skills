@@ -372,4 +372,4 @@ async function removeFromCart(pick) {
 
 module.exports = { orders, filter, fetchPage, ensurePage, search, parseCard,
   cart, addToCart, removeFromCart, productUrl, HOST, CUR, TABS, REGION,
-  BRIDGE, LOCAL_BRIDGE };
+  BRIDGE, LOCAL_BRIDGE, bridge };

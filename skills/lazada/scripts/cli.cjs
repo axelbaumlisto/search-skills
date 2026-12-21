@@ -99,5 +99,5 @@ function table(items) {
   // Гигиена вкладок: Lazada ходит через тот же browser.cjs, что и Shopee,
   // поэтому cleanup закрывает рабочую вкладку и отключается от CDP.
   // Без этого вкладки копятся после каждой упавшей команды.
-  try { await require('./lazada.cjs').BRIDGE.cleanup(); } catch { /* драйвер мог не иметь cleanup */ }
+  try { await require('./lazada.cjs').bridge.cleanup?.(); } catch { /* драйвер мог не иметь cleanup */ }
 });
