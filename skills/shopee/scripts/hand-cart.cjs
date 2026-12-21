@@ -49,6 +49,14 @@ const P = {
   searchInput() {
     return [...document.querySelectorAll('input')].find((e) => { const r = e.getBoundingClientRect(); const d = r.top + scrollY; return r.width > 250 && r.height > 15 && ((r.top >= 0 && r.top < 230) || (d >= 0 && d < 230)) && (!e.type || e.type === 'text' || e.type === 'search'); }) || null;
   },
+  /** Логотип Shopee в шапке (ссылка на главную). Единственный способ уйти с /mall/search
+   *  не вводя адрес: поле поиска там подписано «Search in Shopee Mall» и держит mall-контекст. */
+  logo() {
+    return [...document.querySelectorAll('a[href="/"]')].find((e) => {
+      const r = e.getBoundingClientRect();
+      return r.width > 15 && r.height > 8 && r.top >= 0 && r.top < 200;
+    }) || null;
+  },
   /** Блок аккаунта в шапке. Наведение раскрывает меню с «My Purchase» и прочим —
    *  это единственный способ дойти до заказов, не вводя адрес (go() на Shopee запрещён).
    *  Проверено 14.12.2026: клик по нему открывает /user/purchase/. */
@@ -211,6 +219,8 @@ const RE = {
   toast: 'has been added to your shopping cart|đã được thêm vào giỏ',
 };
 const isProduct = (p, shopid, itemid) => new RegExp(`-i\\.${shopid}\\.${itemid}$|/product/${shopid}/${itemid}$`).test(p);
+/** Страница обычной выдачи. /mall/search сюда НЕ входит — там урезанный каталог. */
+const isResults = (p) => String(p || '') === '/search';
 /** Прокрутить страницу в начало колесом (по Shopee не переходим, только крутим). */
 async function scrollToTop(pg) {
   for (let i = 0; i < 12 && (await pg.ev('scrollY')) > 60; i++) { H.wheel(-6); await sleep(rnd(500, 800)); }
@@ -397,9 +407,32 @@ async function clear() {
 /** Поиск через интерфейс: клик в поле поиска Shopee, набор запроса по буквам, Enter, ожидание выдачи.
  *  Если выдача по этому же запросу (первая страница) уже на экране — заново не ищем: каждый поиск
  *  идёт в счёт, который 30.11.2026 довёл до проверки. Возвращает набранный текст. */
+/** Уйти с mall-выдачи на главную кликом по логотипу.
+ *
+ *  /mall/search ищет только по магазинам Mall. 16.12.2026 по запросу «bột lúa mạch đen
+ *  nguyên cám» он дал 61 карточку БЕЗ нужного товара, а обычный поиск его находил.
+ *  Без этого выхода add честно, но ложно сообщал «товара нет на первой странице». */
+async function leaveMall(pg) {
+  if (!/^\/mall\//.test((await state(pg)).path)) return false;
+  await scrollToTop(pg);
+  if (!(await pg.ev(`!!(${H.el(P.logo)})()`))) throw new Error('мы на /mall/search, а логотипа в шапке нет — уйти с mall-выдачи нечем');
+  await H.clickEl(pg, H.el(P.logo), { label: 'логотип Shopee (уйти с Mall)', top: 0, bottom: 0 });
+  for (let i = 0; i < 20; i++) {
+    await sleep(1000);
+    const s = noVerify(await state(pg).catch(() => ({ path: '' })));
+    if (!/^\/mall\//.test(s.path)) return true;
+  }
+  throw new Error('после клика по логотипу всё ещё на /mall/');
+}
+
 async function typeSearch(pg, query) {
+  await leaveMall(pg);                                               // mall-выдача ищет по урезанному каталогу
   let typed = H.typable(query);
   const same = (x) => String(x || '').normalize('NFC').toLowerCase() === typed.toLowerCase();
+  /* Только /search. /mall/search — ДРУГАЯ выдача: только магазины Mall.
+     16.12.2026 по одному и тому же запросу обычный поиск дал нужный товар, а /mall/search —
+     61 карточку б��з него. Если считать mall-выдачу результатом, скилл молча ищет по
+     урезанному каталогу и врёт, что товара нет. Выход с mall — leaveMall(). */
   const onResults = await pg.ev(`location.pathname === '/search' && !Number(new URLSearchParams(location.search).get('page') || 0) ? new URLSearchParams(location.search).get('keyword') : null`);
   if (!same(onResults)) {                                            // выдача по этому запросу уже на экране — заново не ищем
     /* Поле поиска лежит в шапке, а шапка видна только у верха документа. После
@@ -414,7 +447,7 @@ async function typeSearch(pg, query) {
     H.key('Return');
   }
   let n = 0;
-  for (let i = 0; i < 20 && !n; i++) { await sleep(1000); const s = noVerify(await state(pg).catch(() => ({ path: '' }))); if (s.path === '/search') n = await pg.call(P.cards).catch(() => 0); }
+  for (let i = 0; i < 20 && !n; i++) { await sleep(1000); const s = noVerify(await state(pg).catch(() => ({ path: '' }))); if (isResults(s.path)) n = await pg.call(P.cards).catch(() => 0); }
   if (!n) throw new Error('выдача поиска не появилась за 20 с');
   await sleep(rnd(900, 1600));
   return typed;

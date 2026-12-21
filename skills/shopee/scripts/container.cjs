@@ -45,6 +45,12 @@ const STATE = path.join(STATE_DIR, 'container-browser.json');
 // (addInitScript при connectOverCDP после перехода НЕ срабатывает — замерено
 // 21.12.2026: вкладка теряла метку, page() создавал новую, вкладки копились).
 const OWN_MARK = 'shopee-container-1';
+// Счётчик своих вкладок: после каждой команды должно оставаться ноль,
+// свободных (помеченных) — не больше одной. Пишем в tabs.jsonl (история) и
+// tabs.json (последнее значение), чтобы утечку было видно и можно было спросить
+// «сколько сейчас твоих вкладок».
+const TABS_STATE = path.join(STATE_DIR, 'tabs.json');
+const TABS_LOG = path.join(STATE_DIR, 'tabs.jsonl');
 
 const docker = (args, opts = {}) => execFileSync('docker', args, { stdio: 'pipe', timeout: 60000, ...opts }).toString().trim();
 
@@ -66,6 +72,28 @@ function markUse() {
     fs.mkdirSync(STATE_DIR, { recursive: true });
     fs.writeFileSync(STATE, JSON.stringify({ last: Date.now(), port: PORT, name: NAME }));
   } catch { /* отметка не критична */ }
+}
+
+/** Помеченные свои вкладки в контексте (не трогаем чужие вкладки владельца). */
+async function ownTabs(ctx) {
+  const mine = [];
+  for (const p of ctx.pages()) {
+    try {
+      const v = await p.evaluate((m) => (window.__marketContainerTab === m || window.name === m) ? '1' : '', OWN_MARK);
+      if (v === '1') mine.push(p);
+    } catch { /* чужая или закрывающаяся */ }
+  }
+  return mine;
+}
+
+/** Счётчик вкладок: одна строка в tabs.jsonl + снимок в tabs.json. */
+function tabsLog(ev, data) {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    const rec = { t: new Date().toISOString(), ev, ...data };
+    fs.appendFileSync(TABS_LOG, JSON.stringify(rec) + '\n');
+    fs.writeFileSync(TABS_STATE, JSON.stringify(rec));
+  } catch { /* счётчик не должен ронять команду */ }
 }
 
 /** Сколько миллисекунд браузер простаивает. */
@@ -185,16 +213,14 @@ async function page() {
   // ЖЁСТКО ОДНА СВОЯ ВКЛАДКА: переиспользуем помеченную, иначе создаём новую.
   // Чужие вкладки НЕ ТРОГАЕМ: в GUI контейнера владелец держит свою сессию
   // (Shopee/Lazada), и закрытие его вкладок = потеря работы.
-  const mine = [];
-  for (const p of ctx.pages()) {
-    try {
-      const v = await p.evaluate((m) => (window.__marketContainerTab === m || window.name === m) ? '1' : '', OWN_MARK);
-      if (v === '1') mine.push(p);
-    } catch { /* чужая или закрывающаяся */ }
-  }
-  if (mine.length) {
+  const mine = await ownTabs(ctx);
+  let closedExtra = 0;
+  if (mine.length > 1) {
     // свои лишние (от упавших запусков) закрываем — остаётся одна вкладка
-    for (const extra of mine.slice(1)) await extra.close().catch(() => {});
+    for (const extra of mine.slice(1)) { await extra.close().catch(() => {}); closedExtra++; }
+  }
+  tabsLog('open', { ownBefore: mine.length, closedExtra, total: ctx.pages().length });
+  if (mine.length) {
     _page = mine[0];
     return _page;
   }
@@ -322,19 +348,24 @@ async function cleanup() {
   // (http://localhost:3011), включая вход в Shopee.
   try {
     if (_page && !_page.isClosed()) await _page.close().catch(() => {});
-    else {
-      const ctx = _browser && _browser.contexts()[0];
-      if (ctx) {
-        for (const p of ctx.pages()) {
-          try {
-            if ((await p.evaluate((m) => window.__marketContainerTab === m || window.name === m, OWN_MARK))) {
-              await p.close().catch(() => {});
-            }
-          } catch { /* чужая */ }
-        }
-      }
-    }
   } catch { /* уже закрыта */ }
+  // Счётчик: после команды своих вкладок быть не должно. Если что-то
+  // осталось (упавший запуск) — добиваем и пишем об этом в tabs.jsonl.
+  try {
+    const ctx = _browser && _browser.contexts()[0];
+    if (ctx) {
+      const left = await ownTabs(ctx);
+      for (const p of left) await p.close().catch(() => {});
+      if (left.length) await sleep(300);
+      const again = ctx.pages().length ? await ownTabs(ctx) : [];
+      tabsLog('cleanup', {
+        closedLeftover: left.length,
+        ownLeft: again.length,
+        total: ctx.pages().length,
+        ...(again.length ? { warn: 'СВОИ ВКЛАДКИ ОСТАЛИСЬ' } : {}),
+      });
+    }
+  } catch { /* контекст уже мог умереть */ }
   // Отключаемся от CDP, но процесс Chromium оставляем жить.
   try { if (_browser) await _browser.close().catch(() => {}); } catch { /* уже отключён */ }
   _page = null; _browser = null;
@@ -345,4 +376,5 @@ module.exports = {
   runJS, runFile, json, jsonFile, go, autoScroll,
   stopServer: stop, start, stop, serverAlive, sleep, showTab, hideTab,
   idleMs, markUse, cdpAlive, domIsVisible, cleanup,
+  ownTabs, tabsLog,
 };
