@@ -267,15 +267,15 @@ const GOTO_OK = /(^|\.)(lazada\.|lazada\.vn|wikipedia\.org|github\.com|google\.c
    Поэтому для этих доменов go() не навигация, а ошибка: путь только через
    интерфейс (поле поиска, карточки, значок корзины, меню аккаунта) — это
    делают hands.cjs / hand-cart.cjs.                                  */
-const NO_NAV = /(^|\.)shopee\.(vn|co\.th)$/i;
+const NO_NAV = /(^|\.)(shopee|lazada)\.(vn|co\.th)$/i;
 
 async function go(url, settleMs = 13000) {
   let host = '';
   try { host = new URL(String(url)).host; } catch { /* не абсолютный — навигации не будет */ }
   if (NO_NAV.test(host)) {
-    throw new Error(`прямой переход на ${host} запрещён: Shopee отвечает на навигацию из кода страницей /verify. `
-      + 'Ходить только через интерфейс — поле поиска, карточка в выдаче, значок корзины, меню аккаунта '
-      + '(см. hands.cjs и hand-cart.cjs).');
+    throw new Error(`прямой переход на ${host} запрещён: Shopee отвечает на навигацию из кода страницей /verify, `
+      + 'а Lazada — правило владельца (только поле поиска, карточки, кнопки). Ходить только через интерфейс — '
+      + 'поле поиска, карточка в выдаче, значок корзины, меню аккаунта (см. hands.cjs, hand-cart.cjs, lazada.cjs).');
   }
   const p = await page();
   markUse();
