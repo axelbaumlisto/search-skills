@@ -172,10 +172,29 @@ async function ensurePage() {
   await uiEnsureSite(p);
   const here = String(await p.evaluate(() => location.href).catch(() => '')) || '';
   if (here.includes('/customer/order')) return;
-  // ссылка на заказы в шапке (My Orders / Track my order)
+  /* Ссылка My Orders лежит в дропдауне аккаунта и до его открытия
+     visibility:hidden — elementHandle.click() по ней висит 30 с и падает
+     («element is not visible»). Замерено 27.12.2026 в контейнере:
+     наведение не помогает, меню открывается только кликом по имени аккаунта
+     («…'S ACCOUNT» / «บัญชีของฉัน»), после него внутри .account-item-anchor
+     все пункты visible. Тогда и кликаем по «My Orders». */
+  const opened = await p.evaluate(() => {
+    const a = document.querySelector('a[href*="customer/order/index"]');
+    if (a && getComputedStyle(a).visibility === 'visible') return true;   // уже в меню
+    const name = [...document.querySelectorAll('span')]
+      .find((s) => /account|บัญชี/i.test(s.innerText || '') && s.getBoundingClientRect().width > 0);
+    if (!name) return false;
+    name.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+    return true;
+  }).catch(() => false);
+  if (!opened) throw new Error('нет ссылки на заказы: не нашлось и имени аккаунта — открой My Orders руками');
+  await bridge.sleep(900);
   const link = await p.$('a[href*="customer/order/index"]');
-  if (!link) throw new Error('нет ссылки на заказы в шапке — открой My Orders руками');
-  await link.click();
+  if (!link) throw new Error('нет ссылки на заказы в меню аккаунта — открой My Orders руками');
+  await link.click({ timeout: 8000 }).catch(async (e) => {
+    const vis = await link.evaluate((el) => getComputedStyle(el).visibility).catch(() => '?');
+    throw new Error(`клик по My Orders не прошёл (visibility=${vis}): ${String(e.message || e).slice(0, 100)}`);
+  });
   for (let i = 0; i < 30; i++) {
     await bridge.sleep(600);
     const u = String(await p.evaluate(() => location.href).catch(() => '')) || '';
