@@ -199,11 +199,35 @@ async function openChat(page, name) {
       for (const el of document.querySelectorAll('.conv-item-title__name')) {
         const r = el.getBoundingClientRect();
         if (!r.width || !r.height) continue;
-        out.push({ t: (el.innerText || '').replace(/[\u200b-\u200f\uFEFF]/g, '').trim(), x: r.x + r.width / 2, y: r.y + r.height / 2 });
+        // Zalo подставляет NBSP (\u00a0) внутри названий — нормализуем в пробел,
+        // иначе «Trang Ngo» из argv никогда не совпадёт с «Trang\u00a0Ngo»
+        const raw = (el.innerText || '').replace(/[\u200b-\u200f\uFEFF\u00a0]/g, ' ').replace(/\s+/g, ' ').trim();
+        out.push({ t: raw, x: r.x + r.width / 2, y: r.y + r.height / 2 });
       }
       return out;
     });
     return nodes.filter(n => n.t && n.y > 60);
+  };
+  // клик через JS по самому элементу строки: координатный mouse.click промахивается,
+  // когда виртуализированный список перерисовывается между чтением и кликом
+  const clickRow = async (rowName) => {
+    return page.evaluate((nm) => {
+      for (const el of document.querySelectorAll('.conv-item-title__name')) {
+        const t = (el.innerText || '').replace(/[\u200b-\u200f\uFEFF\u00a0]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (t === nm || t.startsWith(nm)) {
+          const item = el.closest('.conv-item') || el.closest('[class*="conv-item"]') || el.parentElement;
+          const r = item.getBoundingClientRect();
+          const o = { bubbles: true, cancelable: true, clientX: r.x + r.width / 2, clientY: r.y + r.height / 2 };
+          item.dispatchEvent(new PointerEvent('pointerdown', o));
+          item.dispatchEvent(new MouseEvent('mousedown', o));
+          item.dispatchEvent(new PointerEvent('pointerup', o));
+          item.dispatchEvent(new MouseEvent('mouseup', o));
+          item.dispatchEvent(new MouseEvent('click', o));
+          return t;
+        }
+      }
+      return null;
+    }, rowName);
   };
   let rows = await grabRows();
   let hit = rows.find(r => r.t === name) || rows.find(r => r.t.startsWith(name));
@@ -221,11 +245,20 @@ async function openChat(page, name) {
     }
   }
   if (hit) {
-    await page.mouse.click(hit.x, hit.y);
-    await page.waitForTimeout(2200);
-    const hdr = norm(await page.locator('.header-title').first().innerText().catch(() => ''));
-    if (key(hdr) && (key(hdr) === key(name) || key(hdr).startsWith(key(name)))) return;
-    if (hdr) throw new Error(`открылся не тот чат: ожидался «${name}», открыт «${hdr}»`);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await clickRow(hit.t);
+      await page.waitForTimeout(2200);
+      const hdr = norm(await page.locator('.header-title').first().innerText().catch(() => ''));
+      if (key(hdr) && (key(hdr) === key(name) || key(hdr).startsWith(key(name)))) return;
+      // промах: перечитываем список и пробуем ещё раз
+      rows = await grabRows();
+      hit = rows.find(r => r.t === name) || rows.find(r => r.t.startsWith(name));
+      if (!hit) break;
+    }
+    const hdr2 = norm(await page.locator('.header-title').first().innerText().catch(() => ''));
+    if (hdr2 && !(key(hdr2) === key(name) || key(hdr2).startsWith(key(name)))) {
+      throw new Error(`открылся не тот чат: ожидался «${name}», открыт «${hdr2}»`);
+    }
     return;
   }
 
@@ -254,11 +287,11 @@ async function openChat(page, name) {
     const found = await grabRows();
     const h2 = found.find(r => r.t === name) || found.find(r => r.t.startsWith(name));
     if (h2) {
-      await page.mouse.click(h2.x, h2.y);
+      await clickRow(h2.t);
       await page.waitForTimeout(2500);
       const hdr = norm(await page.locator('.header-title').first().innerText().catch(() => ''));
       if (key(hdr) && (key(hdr) === key(name) || key(hdr).startsWith(key(name)))) return;
-      if (hdr) throw new Error(`открылся не тот чат: ожидался «${name}», открыт «${hdr}»`);
+      if (hdr && attempt >= 2) throw new Error(`открылся не тот чат: ожидался «${name}», открыт «${hdr}»`);
     }
     // выдача тоже прокручивается
     const lb2 = await page.locator('#conversationList').boundingBox().catch(() => null);
@@ -576,13 +609,48 @@ async function photoBubbles(page, name) {
   return { bubbles, n: await bubbles.count() };
 }
 
-/** Список фото в видимой части диалога, нумерация с конца: 1 — самое свежее. */
+/** Список фото в видимой части диалога, нумерация с конца: 1 — самое свежее.
+ *  Отдаём размер, направление (me / they) и время сообщения (из message-frame_<ms>). */
 async function photos(page, name) {
   const { n } = await photoBubbles(page, name);
   if (!n) return [];
-  const sizes = await page.$$eval('#chatViewContainer .photo-message-v2 img.zimg-el',
-    els => els.map(e => ({ w: e.naturalWidth, h: e.naturalHeight })));
-  return sizes.reverse();
+  const rows = await page.evaluate(() => {
+    const out = [];
+    for (const el of document.querySelectorAll('#chatViewContainer .photo-message-v2')) {
+      const im = el.querySelector('img.zimg-el') || el.querySelector('img');
+      const frame = el.closest('[id^="message-frame_"]');
+      const ts = frame ? Number((frame.id || '').replace('message-frame_', '')) : 0;
+      // «моё» сообщение Zalo помечает классом -me (у пузыря) и me (у frame)
+      const me = /(^|\s)-me(\s|$)/.test(el.className || '') || /(^|\s)me(\s|$)/.test(frame?.className || '');
+      out.push({ w: im?.naturalWidth || 0, h: im?.naturalHeight || 0, me, ts });
+    }
+    return out;
+  });
+  return rows.reverse();          // 1 — самое свежее
+}
+
+/** Все вложения диалога одним списком: и фото, и файлы, свежие сверху.
+ *  Нужен, когда «файл» пришёл картинкой (скрин чека) — files его не видит,
+ *  а photos не видит pdf. */
+async function attachments(page, name) {
+  await openChat(page, name);
+  await page.waitForTimeout(1200);
+  const rows = await page.evaluate(() => {
+    const out = [];
+    for (const frame of document.querySelectorAll('#chatViewContainer [id^="message-frame_"]')) {
+      const ts = Number((frame.id || '').replace('message-frame_', '')) || 0;
+      const me = /(^|\s)me(\s|$)/.test(frame.className || '');
+      const f = frame.querySelector('.file-message__content-title');
+      if (f) out.push({ kind: 'file', name: (f.getAttribute('title') || f.innerText || '').trim(), me, ts });
+      const ph = frame.querySelector('.photo-message-v2');
+      if (ph) {
+        const im = ph.querySelector('img.zimg-el') || ph.querySelector('img');
+        out.push({ kind: 'photo', name: `${im?.naturalWidth || 0}×${im?.naturalHeight || 0}`, me, ts });
+      }
+    }
+    return out.sort((a, b) => b.ts - a.ts);
+  });
+  return rows;
 }
 
 /** Все полноразмерные blob-картинки открытого просмотрщика в base64. */
@@ -756,11 +824,18 @@ if (cmd === 'tabs') {
     const max = parseInt(process.argv[5] || '8000', 10);
     console.log(`### ${path.split('/').pop()}`);
     console.log(body ? body.slice(0, max) : '(текста извлечь не удалось — это скан или картинка)');
+  } else if (cmd === 'attachments') {
+    if (!arg) { console.error('usage: attachments "<чат>" [n]'); process.exit(1); }
+    const rows = await attachments(page, arg);
+    const lim = Number(arg2) || 40;
+    if (!rows.length) console.log('вложений в видимой части диалога нет');
+    const hhmm = ts => { const d = new Date(ts); return `${String(d.getDate()).padStart(2,'0')}/${String(d.getMonth()+1).padStart(2,'0')} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`; };
+    rows.slice(0, lim).forEach((r, i) => console.log(`${String(i + 1).padStart(2)}. ${r.kind === 'photo' ? 'фото' : 'файл'} · ${r.me ? 'я' : 'они'} · ${hhmm(r.ts)} · ${r.name}`));
   } else if (cmd === 'photos') {
     if (!arg) { console.error('usage: photos "<чат>"'); process.exit(1); }
     const rows = await photos(page, arg);
     if (!rows.length) console.log('фотографий в видимой части диалога нет');
-    rows.forEach((r, i) => console.log(`${String(i + 1).padStart(2)}. ${r.w}×${r.h}`));
+    rows.forEach((r, i) => console.log(`${String(i + 1).padStart(2)}. ${r.w}×${r.h}${r.me ? '  (моё)' : ''}`));
   } else if (cmd === 'getimg') {
     if (!arg) { console.error('usage: getimg "<чат>" [n]  — n считается с конца, 1 = самое свежее'); process.exit(1); }
     const dir = process.env.ZALO_DOWNLOAD_DIR || join(homedir(), 'Downloads', 'zalo');
@@ -796,7 +871,7 @@ if (cmd === 'tabs') {
     const lines = await read(page, arg, Number(arg2) || 40, Number(process.argv[5] || 0));
     lines.forEach(l => console.log(l));
   } else {
-    console.error('команды: list | read "Имя" [n] [scroll] | imgs "Имя" [n] | find | files | get | text | photos | getimg | tabs');
+    console.error('команды: list | read "Имя" [n] [scroll] | imgs "Имя" [n] | find | files | attachments | get | text | photos | getimg | tabs');
     process.exit(1);
   }
   // после любой команды оставляем Zalo в чистом состоянии, иначе следующий
