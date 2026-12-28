@@ -95,6 +95,18 @@ async function closeSearch(page) {
   }
 }
 
+/* --- имена чатов: одна нормализация на весь файл -------------------------
+ * Zalo вставляет в названия невидимые символы: NBSP (\u00a0), zero-width.
+ * Из-за NBSP «Trang Ngo» из argv не совпадал с «Trang\u00a0Ngo» — скрипт
+ * уходил в поиск и открывал соседний чат. Нормализуем в одном месте. */
+const normName = t => (t || '').replace(/[\u200b-\u200f\uFEFF\u00a0]/g, ' ').replace(/\s+/g, ' ').trim();
+/** Ключ для сверки заголовка открытого чата: без пробелов и регистра. */
+const chatKey = t => normName(t).replace(/\s+/g, '').toLowerCase();
+/** Один и тот же чат? Точное совпадение или начало имени (Zalo режет длинные). */
+const sameChat = (a, b) => { const ka = chatKey(a), kb = chatKey(b); return !!ka && (ka === kb || ka.startsWith(kb)); };
+/** Найти строку диалога по имени в списке {t, ...}. */
+const findRow = (rows, name) => { const n = normName(name); return rows.find(r => r.t === n) || rows.find(r => r.t.startsWith(n)); };
+
 /** Список диалогов: имя, время, превью — по одному на строку. */
 async function list(page, n) {
   await closeSearch(page);
@@ -103,7 +115,9 @@ async function list(page, n) {
   const blocks = raw.split('\n').map(s => s.trim()).filter(Boolean);
   const out = [];
   for (let i = 0; i < blocks.length; i += 3) {
-    const [name, when, preview] = [blocks[i], blocks[i + 1], blocks[i + 2]];
+    // normName: Zalo отдаёт NBSP внутри имён — без нормализации имя из вывода
+    // list нельзя передать в read/openChat (сравнение не совпадёт)
+    const [name, when, preview] = [normName(blocks[i]), normName(blocks[i + 1]), normName(blocks[i + 2])];
     if (!name) continue;
     out.push({ name, when: when || '', preview: preview || '' });
   }
@@ -184,29 +198,21 @@ async function openChat(page, name) {
   }
 
   // Список Zalo виртуализирован: элементы переиспользуются, порядок меняется,
-  // а клик по координатам попадает в соседнюю строку. Поэтому сначала читаем
-  // названия, потом кликаем найденный элемент из JS (без координат) и сверяем
-  // заголовок открытого чата.
-  const norm = t => (t || '').replace(/[\u200b-\u200f\uFEFF\u00a0]/g, '').trim();
-  // имя в заголовке может содержать невидимые символы — сверяем без пробелов и регистра
-  const key = t => norm(t).replace(/\s+/g, '').toLowerCase();
-  // Названия чатов лежат в .conv-item-title__name — и в обычном списке, и в
-  // выдаче поиска, но их родители размечены по-разному, поэтому ищем по самому
-  // элементу названия и кликаем по его координатам сразу после чтения.
+  // а клик по координатам попадает в соседнюю строку. Поэтому читаем названия
+  // и кликаем найденный элемент из JS (без координат), потом сверяем заголовок.
+  // Названия лежат в .conv-item-title__name — и в списке, и в выдаче поиска.
   const grabRows = async () => {
     const nodes = await page.evaluate(() => {
       const out = [];
       for (const el of document.querySelectorAll('.conv-item-title__name')) {
         const r = el.getBoundingClientRect();
-        if (!r.width || !r.height) continue;
-        // Zalo подставляет NBSP (\u00a0) внутри названий — нормализуем в пробел,
-        // иначе «Trang Ngo» из argv никогда не совпадёт с «Trang\u00a0Ngo»
+        if (!r.width || !r.height || r.y <= 60) continue;      // шапка панели — не строка
         const raw = (el.innerText || '').replace(/[\u200b-\u200f\uFEFF\u00a0]/g, ' ').replace(/\s+/g, ' ').trim();
-        out.push({ t: raw, x: r.x + r.width / 2, y: r.y + r.height / 2 });
+        if (raw) out.push({ t: raw });
       }
       return out;
     });
-    return nodes.filter(n => n.t && n.y > 60);
+    return nodes;
   };
   // клик через JS по самому элементу строки: координатный mouse.click промахивается,
   // когда виртуализированный список перерисовывается между чтением и кликом
@@ -230,7 +236,7 @@ async function openChat(page, name) {
     }, rowName);
   };
   let rows = await grabRows();
-  let hit = rows.find(r => r.t === name) || rows.find(r => r.t.startsWith(name));
+  let hit = findRow(rows, name);
   if (!hit) {
     // списка может не хватать — прокручиваем в начало и вниз, пока не найдём
     const lb = await page.locator('#conversationList').boundingBox().catch(() => null);
@@ -240,7 +246,7 @@ async function openChat(page, name) {
         await page.mouse.wheel(0, 800);
         await page.waitForTimeout(350);
         rows = await grabRows();
-        hit = rows.find(r => r.t === name) || rows.find(r => r.t.startsWith(name));
+        hit = findRow(rows, name);
       }
     }
   }
@@ -248,15 +254,15 @@ async function openChat(page, name) {
     for (let attempt = 0; attempt < 3; attempt++) {
       await clickRow(hit.t);
       await page.waitForTimeout(2200);
-      const hdr = norm(await page.locator('.header-title').first().innerText().catch(() => ''));
-      if (key(hdr) && (key(hdr) === key(name) || key(hdr).startsWith(key(name)))) return;
+      const hdr = normName(await page.locator('.header-title').first().innerText().catch(() => ''));
+      if (sameChat(hdr, name)) return;
       // промах: перечитываем список и пробуем ещё раз
       rows = await grabRows();
-      hit = rows.find(r => r.t === name) || rows.find(r => r.t.startsWith(name));
+      hit = findRow(rows, name);
       if (!hit) break;
     }
-    const hdr2 = norm(await page.locator('.header-title').first().innerText().catch(() => ''));
-    if (hdr2 && !(key(hdr2) === key(name) || key(hdr2).startsWith(key(name)))) {
+    const hdr2 = normName(await page.locator('.header-title').first().innerText().catch(() => ''));
+    if (hdr2 && !sameChat(hdr2, name)) {
       throw new Error(`открылся не тот чат: ожидался «${name}», открыт «${hdr2}»`);
     }
     return;
@@ -284,13 +290,12 @@ async function openChat(page, name) {
   await box.fill(name);
   await page.waitForTimeout(3000);
   for (let attempt = 0; attempt < 6; attempt++) {
-    const found = await grabRows();
-    const h2 = found.find(r => r.t === name) || found.find(r => r.t.startsWith(name));
+    const h2 = findRow(await grabRows(), name);
     if (h2) {
       await clickRow(h2.t);
       await page.waitForTimeout(2500);
-      const hdr = norm(await page.locator('.header-title').first().innerText().catch(() => ''));
-      if (key(hdr) && (key(hdr) === key(name) || key(hdr).startsWith(key(name)))) return;
+      const hdr = normName(await page.locator('.header-title').first().innerText().catch(() => ''));
+      if (sameChat(hdr, name)) return;
       if (hdr && attempt >= 2) throw new Error(`открылся не тот чат: ожидался «${name}», открыт «${hdr}»`);
     }
     // выдача тоже прокручивается
@@ -301,14 +306,6 @@ async function openChat(page, name) {
     await page.waitForTimeout(700);
   }
   throw new Error(`диалог «${name}» не найден: ни в списке, ни в выдаче поиска нет строки с таким названием`);
-}
-
-/** Проверка, что открылся именно нужный чат, а не группа с упоминанием имени. */
-async function assertChat(page, name) {
-  const hdr = await page.locator('.header-title').first().innerText().catch(() => '');
-  const got = (hdr || '').trim();
-  if (got && got.replace(/\s+/g,'').toLowerCase() !== name.replace(/\s+/g,'').toLowerCase() && !got.replace(/\s+/g,'').toLowerCase().startsWith(name.replace(/\s+/g,'').toLowerCase()))
-    throw new Error(`открылся не тот чат: ожидался «${name}», открыт «${got}»`);
 }
 
 /** Прокрутить ленту вверх: Zalo виртуализирует историю и без скролла отдаёт
@@ -609,33 +606,12 @@ async function photoBubbles(page, name) {
   return { bubbles, n: await bubbles.count() };
 }
 
-/** Список фото в видимой части диалога, нумерация с конца: 1 — самое свежее.
- *  Отдаём размер, направление (me / they) и время сообщения (из message-frame_<ms>). */
-async function photos(page, name) {
-  const { n } = await photoBubbles(page, name);
-  if (!n) return [];
-  const rows = await page.evaluate(() => {
-    const out = [];
-    for (const el of document.querySelectorAll('#chatViewContainer .photo-message-v2')) {
-      const im = el.querySelector('img.zimg-el') || el.querySelector('img');
-      const frame = el.closest('[id^="message-frame_"]');
-      const ts = frame ? Number((frame.id || '').replace('message-frame_', '')) : 0;
-      // «моё» сообщение Zalo помечает классом -me (у пузыря) и me (у frame)
-      const me = /(^|\s)-me(\s|$)/.test(el.className || '') || /(^|\s)me(\s|$)/.test(frame?.className || '');
-      out.push({ w: im?.naturalWidth || 0, h: im?.naturalHeight || 0, me, ts });
-    }
-    return out;
-  });
-  return rows.reverse();          // 1 — самое свежее
-}
-
-/** Все вложения диалога одним списком: и фото, и файлы, свежие сверху.
- *  Нужен, когда «файл» пришёл картинкой (скрин чека) — files его не видит,
- *  а photos не видит pdf. */
-async function attachments(page, name) {
-  await openChat(page, name);
-  await page.waitForTimeout(1200);
-  const rows = await page.evaluate(() => {
+/** Разбор ленты: одна функция на все команды вложений.
+ *  Каждое сообщение Zalo лежит в [id^="message-frame_<ms>"]; «моё» помечено
+ *  классом me у frame (и -me у пузыря картинки). Возвращает вложения
+ *  (фото и файлы) свежими сверху: { kind, name, me, ts }. */
+async function scanAttachments(page) {
+  return page.evaluate(() => {
     const out = [];
     for (const frame of document.querySelectorAll('#chatViewContainer [id^="message-frame_"]')) {
       const ts = Number((frame.id || '').replace('message-frame_', '')) || 0;
@@ -645,12 +621,34 @@ async function attachments(page, name) {
       const ph = frame.querySelector('.photo-message-v2');
       if (ph) {
         const im = ph.querySelector('img.zimg-el') || ph.querySelector('img');
-        out.push({ kind: 'photo', name: `${im?.naturalWidth || 0}×${im?.naturalHeight || 0}`, me, ts });
+        const w = im?.naturalWidth || 0, h = im?.naturalHeight || 0;
+        out.push({ kind: 'photo', name: w && h ? `${w}×${h}` : 'фото', me, ts });
       }
     }
     return out.sort((a, b) => b.ts - a.ts);
   });
-  return rows;
+}
+
+/** Список фото в видимой части диалога, нумерация с конца: 1 — самое свежее.
+ *  Отдаём размер, направление (me / they) и время сообщения (из message-frame_<ms>). */
+async function photos(page, name) {
+  await openChat(page, name);
+  await page.waitForTimeout(1200);
+  const rows = await scanAttachments(page);
+  // 1 — самое свежее (scanAttachments уже отсортировал по ts desc)
+  return rows.filter(r => r.kind === 'photo').map(r => {
+    const [w, h] = r.name.includes('×') ? r.name.split('×').map(Number) : [0, 0];
+    return { w, h, me: r.me, ts: r.ts };
+  });
+}
+
+/** Все вложения диалога одним списком: и фото, и файлы, свежие сверху.
+ *  Нужен, когда «файл» пришёл картинкой (скрин чека) — files его не видит,
+ *  а photos не видит pdf. */
+async function attachments(page, name) {
+  await openChat(page, name);
+  await page.waitForTimeout(1200);
+  return scanAttachments(page);
 }
 
 /** Все полноразмерные blob-картинки открытого просмотрщика в base64. */
@@ -718,11 +716,9 @@ async function watch(page, filter, acc) {
   const f = watchFile(acc);
   let seen = {};
   try { seen = JSON.parse(readFileSync(f, 'utf8')); } catch {}
-  // Zalo ставит в именах и превью НЕРАЗРЫВНЫЕ пробелы — без нормализации
-  // фильтр по обычному пробелу не совпадает никогда
-  const nb = x => (x || '').replace(/\u00a0/g, ' ').trim();
-  const rows = (await list(page, 40)).map(r => ({ ...r, name: nb(r.name), preview: nb(r.preview) }));
-  const pats = filter ? filter.split(',').map(x => nb(x).toLowerCase()).filter(Boolean) : null;
+  // имена и превью приходят с NBSP — нормализуем тем же normName, что и чаты
+  const rows = (await list(page, 40)).map(r => ({ ...r, name: normName(r.name), preview: normName(r.preview) }));
+  const pats = filter ? filter.split(',').map(x => normName(x).toLowerCase()).filter(Boolean) : null;
   const fresh = [];
   for (const r of rows) {
     if (pats && !pats.some(p => r.name.toLowerCase().includes(p))) continue;
@@ -835,7 +831,7 @@ if (cmd === 'tabs') {
     if (!arg) { console.error('usage: photos "<чат>"'); process.exit(1); }
     const rows = await photos(page, arg);
     if (!rows.length) console.log('фотографий в видимой части диалога нет');
-    rows.forEach((r, i) => console.log(`${String(i + 1).padStart(2)}. ${r.w}×${r.h}${r.me ? '  (моё)' : ''}`));
+    rows.forEach((r, i) => console.log(`${String(i + 1).padStart(2)}. ${r.w && r.h ? `${r.w}×${r.h}` : 'размер?'}${r.me ? '  (моё)' : ''}`));
   } else if (cmd === 'getimg') {
     if (!arg) { console.error('usage: getimg "<чат>" [n]  — n считается с конца, 1 = самое свежее'); process.exit(1); }
     const dir = process.env.ZALO_DOWNLOAD_DIR || join(homedir(), 'Downloads', 'zalo');
