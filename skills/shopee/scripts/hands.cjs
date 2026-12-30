@@ -215,9 +215,24 @@ async function visible() {
   }
   return null;
 }
-/** Листать вкладки Ctrl+Tab, пока на экране не окажется подходящая. */
+/** Перевести подходящую вкладку на передний план и вернуть её.
+ *  29.12.2026: Ctrl+Tab по кругу не работает, когда на экране чужая вкладка (meInvoice),
+ *  а нужная — shopee: wlrctl-овский Ctrl+Tab в контейнере не переключает вкладки, и
+ *  switchTo возвращал null («нет вкладки shopee.vn»). Поэтому сначала пробуем штатный
+ *  Chrome-механизм активации вкладки через CDP HTTP /json/activate/<id> — это НЕ навигация
+ *  и не переход по адресу, просто фокус на уже открытую вкладку. Ctrl+Tab остаётся запасным. */
 async function switchTo(pred) {
-  const n = (await tabs()).length;
+  const all = await tabs();
+  const match = all.find((t) => { try { return pred(t); } catch { return false; } });
+  if (match) {
+    const v0 = await visible();
+    if (v0 && pred(v0.tab)) return v0;
+    try { await fetch(`${CDPH}/json/activate/${match.id}`); } catch { /* ниже — Ctrl+Tab */ }
+    await sleep(rnd(700, 1100));
+    const v = await visible();
+    if (v && pred(v.tab)) return v;
+  }
+  const n = all.length;
   for (let i = 0; i <= n; i++) {
     const v = await visible();
     if (v && pred(v.tab)) return v;
