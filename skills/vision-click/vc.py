@@ -64,13 +64,15 @@ def ask(goal, history=None, shot_path=SHOT, timeout=180):
         {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64(shot_path)}},
     ]})
     body = json.dumps({"model": MODEL, "messages": msgs, "temperature": 0.1,
-                       "max_tokens": 400}).encode()
+                       "max_tokens": 2000}).encode()
     req = urllib.request.Request(URL, data=body, headers={
         "Content-Type": "application/json", "Authorization": f"Bearer {KEY}"})
     t0 = time.time()
     with urllib.request.urlopen(req, timeout=timeout) as r:
         d = json.load(r)
-    txt = d["choices"][0]["message"]["content"].strip()
+    msg = d["choices"][0]["message"]
+    # модель «думающая»: если content пуст (весь бюджет ушёл в reasoning), берём reasoning
+    txt = (msg.get("content") or msg.get("reasoning_content") or "").strip()
     dt = time.time() - t0
     return parse(txt), txt, dt
 
