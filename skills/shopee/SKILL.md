@@ -324,6 +324,24 @@ the default profile, so CDP on the real profile is not an option either. Hence t
 - playwright comes from `$SHOPEE_NODE_MODULES` via `NODE_PATH` (default: `node_modules` next to the skill)
 - debug: `SHOPEE_DEBUG=1` prints the built URL and accepted/skipped XHRs
 
+## Анти-детектор: НЕЛЬЗЯ ходить через Playwright по Shopee (29.12.2026)
+
+Правило владельца после серии `/verify`: **руками (Playwright/CDP) по Shopee не ходить вообще**.
+Штатный путь `shopee.sh search/item/cart/add` идёт через `hands.cjs` → `wlrctl pointer` +
+`wtype` (настоящий курсор и клавиатура десктопа контейнера) и не ловится. Свои разовые
+скрипты на Playwright (`page.click`, `p.keyboard.type`, `p.mouse.click`) — это CDP-синтетика,
+и Shopee на неё отвечает `verify/traffic/error` (замерено 30.11.2026, повторено 29.12.2026).
+Признаки, по которым меня ловили:
+
+- клик/набор через Playwright (`link.click()`, `p.keyboard.type()`, `p.mouse.click()`) — НЕЛЬЗЯ;
+- `--headless` (отдельный браузер + `location.assign('/search?keyword=…')`) — выключен наглухо
+  (`flag('headless')` при контейнере всегда false);
+- серия запросов без паузы: между командами к Shopee ≥ 30 с, одно действие за раз;
+- повторные попытки после `/verify` — не долбить, ждать владельца (капчу проходит только он).
+
+Если что-то надо прочитать/нажать на Shopee — либо команда `shopee.sh` (она сама ведёт через
+`hands.cjs`), либо владелец открывает вкладку в GUI, а я только читаю DOM.
+
 ## Контейнер: корзина только настоящими нажатиями
 
 С `SHOPEE_BROWSER=container` команды `cart`, `clear` и `add` работают через
