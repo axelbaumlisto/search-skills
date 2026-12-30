@@ -14,13 +14,19 @@ const { runJS, runFile, json, jsonFile, go, autoScroll, sleep, showTab, hideTab 
 
 const argv = process.argv.slice(2);
 const cmd = argv[0];
-const flag = (n) => argv.includes(`--${n}`);
+const rawFlag = (n) => argv.includes(`--${n}`);
 const val = (n, d = null) => { const i = argv.indexOf(`--${n}`); return i > -1 && argv[i + 1] ? argv[i + 1] : d; };
 /* Корзина в контейнере — только настоящими нажатиями (hands.cjs / hand-cart.cjs).
    Нажатия, подставленные через отладчик, Shopee отклоняет: 30.11.2026 такой клик по товару
    дал 90309999 и /verify за секунду, а настоящий указатель в той же сессии прошёл удаление
    и добавление всей корзины. SHOPEE_HANDS=0 возвращает старый путь — только для отладки. */
 const HANDS = BROWSER.driverName === 'container' && process.env.SHOPEE_HANDS !== '0';
+/* С контейнером прямой путь выключен наглухо (29.12.2026, требование владельца):
+   `--headless` — это отдельный браузер с location.assign('/search?keyword=…'), т.е.
+   переход по адресу из кода, который Shopee ловит как бота (verify/traffic). Раньше
+   флаг был «осознанно можно», теперь молча игнорируется: читаем только через
+   интерфейс живой вкладки (handSearch / typeSearch). */
+const flag = (n) => (n === 'headless' && HANDS ? false : rawFlag(n));
 const handCart = () => require(`${__dirname}/hand-cart.cjs`);
 /* Заказы через интерфейс (меню аккаунта) и их разбор — тем же кодом, что и раньше,
    просто текст читается со страницы, открытой нажатиями. */

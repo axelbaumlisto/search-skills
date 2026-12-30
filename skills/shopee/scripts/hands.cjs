@@ -86,10 +86,17 @@ const src = (fn) => { const s = String(fn); return /^(async\s+)?function\b|^\(|^
 /** Элемент для clickEl: самодостаточная функция страницы + аргументы → «() => Element». */
 const el = (fn, ...args) => `() => (${src(fn)})(${args.map((a) => JSON.stringify(a)).join(',')})`;
 
-/** Геометрия окна. Пересчёт «страница → экран» выверен только для окна во весь экран. */
+/** Геометрия окна. Пересчёт «страница → экран» считает только окно без рамки:
+ *  cy — высота хрома (outerHeight - innerHeight), плюс смещение окна по вертикали
+ *  (screenY). 29.12.2026: после разблокировки владельцем окно встало на y=90
+ *  (панель labwc сверху, 90 px) — раньше geo просто падала с «не во весь экран»,
+ *  и add не работал. Теперь sy входит в cy, а по горизонтали окно по-прежнему
+ *  должно начинаться от левого края (sx=0), масштаб 1. */
 async function geo(pg) {
   const g = await pg.ev('({ iw: innerWidth, ih: innerHeight, cy: outerHeight - innerHeight, sx: screenX, sy: screenY, dpr: devicePixelRatio })');
-  if (g.sx !== 0 || g.sy !== 0 || g.dpr !== 1) throw new Error(`окно браузера не во весь экран или масштаб не 1 (${JSON.stringify(g)}) — координаты не выверены`);
+  if (g.sx !== 0 || g.dpr !== 1) throw new Error(`окно браузера не от левого края или масштаб не 1 (${JSON.stringify(g)}) — координаты не выверены`);
+  g.cy += g.sy;                                  // окно может стоять ниже верхнего края экрана
+  g.winSy = g.sy;
   return g;
 }
 
